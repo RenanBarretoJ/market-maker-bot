@@ -32,12 +32,16 @@ with suppress(Exception):
 from bot.config import CONFIG, PROJECT_ROOT, mode          # noqa: E402
 from bot.data.market_registry import MarketRegistry         # noqa: E402
 from bot.data.polymarket_ws import PolymarketWSClient       # noqa: E402
+from bot.execution.order_router import OrderRouter          # noqa: E402
+from bot.execution.position_tracker import PositionTracker  # noqa: E402
 from bot.execution.quote_manager import QuoteManager        # noqa: E402
 from bot.pricing.inventory import InventoryManager          # noqa: E402
 from bot.pricing.stoikov import StoikovModel                # noqa: E402
 from bot.pricing.volatility import VolatilityCalculator     # noqa: E402
+from bot.risk.event_guard import EventGuard                 # noqa: E402
 from bot.risk.kill_switch import KillSwitch                 # noqa: E402
 from bot.utils.logger import get_logger                     # noqa: E402
+from bot.utils.telegram import TelegramAlerter              # noqa: E402
 from database.sqlite_db import AsyncSQLiteDB                # noqa: E402
 
 
@@ -56,13 +60,14 @@ class Bot:
         )
         self.inventory = InventoryManager()
         self.volatility = VolatilityCalculator()
+        self.position_tracker = PositionTracker()
+        self.order_router = OrderRouter()
+        self.telegram = TelegramAlerter()
         self.kill_switch = KillSwitch(db=self.db)
+        self.kill_switch.bind(order_router=self.order_router, telegram=self.telegram)
+        self.event_guard = EventGuard(self.registry, db=self.db)
         self.ws = PolymarketWSClient()
 
-        self.order_router = None
-        self.position_tracker = None
-        self.event_guard = None
-        self.telegram = None
         self.sync_manager = None
         self.broadcaster = None
 
@@ -85,6 +90,14 @@ class Bot:
     async def start(self) -> None:
         self._print_banner()
         await self.db.init_db()
+        await self.telegram.start()
+
+        markets = [m["id"] for m in self.registry.get_all_markets()]
+        await self.telegram.send(
+            f"🟢 Bot iniciado | Mercados: {', '.join(markets) or '(nenhum)'} | "
+            f"Modo: {mode()}",
+            priority="WARNING",
+        )
 
         self.quote_manager = QuoteManager(
             db=self.db,
@@ -156,9 +169,18 @@ class Bot:
         for t in self._tasks:
             with suppress(asyncio.CancelledError, Exception):
                 await t
+        with suppress(Exception):
+            await self.order_router.cancel_all_orders()
         if self.sync_manager is not None:
             with suppress(Exception):
                 await self.sync_manager.force_sync()
+        daily = await self.db.get_daily_pnl()
+        await self.telegram.send(
+            f"🔴 Bot parado | PnL final: ${float(daily.get('realized_pnl') or 0):.2f} | "
+            f"Trades: {int(daily.get('num_trades') or 0)}",
+            priority="WARNING",
+        )
+        await self.telegram.stop()
         await self.db.close()
         log.info("shutdown complete")
 
