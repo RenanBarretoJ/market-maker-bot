@@ -1,0 +1,56 @@
+mode: dry_run
+
+bot:
+  loop_interval_seconds: 2.0
+  quote_refresh_seconds: 5.0
+  base_currency: USDC
+
+pricing:
+  gamma: 0.5
+  k: 1.5
+  min_spread: 0.002
+  max_spread: 0.08
+  tick_size: 0.001
+  default_ttl_hours: 24.0
+
+inventory:
+  target: 0.0
+  max_position: 500.0
+  base_order_size: 10.0
+  min_order_size: 1.0
+  skew_scale: 0.5
+
+volatility:
+  window_seconds: 900
+  min_sigma: 0.005
+  max_sigma: 0.5
+
+risk:
+  daily_loss_limit: -50.0
+  max_drawdown: -100.0
+  max_inventory_usd: 500.0
+  max_latency_ms: 2000
+  cooldown_seconds: 300
+
+polymarket:
+  ws_url: wss://ws-subscriptions-clob.polymarket.com/ws/market
+  rest_url: https://clob.polymarket.com
+  reconnect_delay_seconds: 5
+  max_reconnect_attempts: 0  # 0 = unlimited
+  markets: []  # list of token_ids the bot watches
+
+database:
+  sqlite_path: database/marketmaker.db
+  sync_interval_seconds: 60
+
+logging:
+  level: INFO
+  directory: logs
+  rotation: daily
+
+telegram:
+  enabled: false
+
+dashboard:
+  host: 0.0.0.0
+  port: 8080
