@@ -206,7 +206,17 @@ class OrderRouter:
 
     def _has_credentials(self, platform: str) -> bool:
         if platform == "polymarket":
-            return bool(ENV.get("POLYMARKET_API_KEY")) and bool(ENV.get("POLYMARKET_PRIVATE_KEY"))
+            # CLOB submission needs the 3-leg API auth plus the Polygon
+            # wallet key (to sign on-chain orders). Any missing leg => no creds.
+            return all(ENV.get(k) for k in (
+                "POLYMARKET_API_KEY",
+                "POLYMARKET_API_SECRET",
+                "POLYMARKET_API_PASSPHRASE",
+                "POLYGON_PRIVATE_KEY",
+            ))
         if platform == "kalshi":
-            return bool(ENV.get("KALSHI_API_KEY")) and bool(ENV.get("KALSHI_API_SECRET"))
+            # v3: (api_key_id, private_key_path) preferred; v2 accepted as fallback.
+            v3 = bool(ENV.get("KALSHI_API_KEY_ID") and ENV.get("KALSHI_PRIVATE_KEY_PATH"))
+            v2 = bool(ENV.get("KALSHI_API_KEY") and ENV.get("KALSHI_API_SECRET"))
+            return v3 or v2
         return False

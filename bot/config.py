@@ -25,22 +25,38 @@ def _load_yaml(path: Path) -> dict[str, Any]:
 
 def _load_env() -> dict[str, str]:
     load_dotenv(PROJECT_ROOT / ".env")
+    # Polymarket CLOB requires 3-leg auth (key/secret/passphrase) for L2
+    # signed requests plus a Polygon wallet private key for L1 on-chain order
+    # signing. POLYGON_PRIVATE_KEY is the canonical name we use; the legacy
+    # POLYMARKET_PRIVATE_KEY is kept as a fallback so existing configs work.
+    polygon_pk = (
+        os.getenv("POLYGON_PRIVATE_KEY")
+        or os.getenv("POLYMARKET_PRIVATE_KEY", "")
+    )
     return {
-        "POLYMARKET_PRIVATE_KEY": os.getenv("POLYMARKET_PRIVATE_KEY", ""),
+        # Polymarket
+        "POLYGON_PRIVATE_KEY": polygon_pk,
+        "POLYMARKET_PRIVATE_KEY": polygon_pk,  # alias, same value
         "POLYMARKET_API_KEY": os.getenv("POLYMARKET_API_KEY", ""),
+        "POLYMARKET_API_SECRET": os.getenv("POLYMARKET_API_SECRET", ""),
+        "POLYMARKET_API_PASSPHRASE": os.getenv("POLYMARKET_API_PASSPHRASE", ""),
         "POLYMARKET_PROXY_ADDRESS": os.getenv("POLYMARKET_PROXY_ADDRESS", ""),
+        # Kalshi (v3 signed requests: API key id + RSA private key file)
+        "KALSHI_API_KEY_ID": os.getenv("KALSHI_API_KEY_ID", ""),
+        "KALSHI_PRIVATE_KEY_PATH": os.getenv("KALSHI_PRIVATE_KEY_PATH", ""),
+        # Legacy Kalshi v2 creds, kept for back-compat with older setups:
         "KALSHI_API_KEY": os.getenv("KALSHI_API_KEY", ""),
         "KALSHI_API_SECRET": os.getenv("KALSHI_API_SECRET", ""),
+        # Supabase — writes need service_role (bypasses RLS). Fall back to the
+        # publishable key if only that is set (reads work, writes depend on RLS).
         "SUPABASE_URL": os.getenv("SUPABASE_URL", ""),
-        # Writes need service_role (bypasses RLS). Fall back to SUPABASE_KEY
-        # if the service key isn't set, so publishable-only setups still work
-        # for read-only/anon-allowed tables.
         "SUPABASE_KEY": (
             os.getenv("SUPABASE_SERVICE_KEY")
             or os.getenv("SUPABASE_KEY", "")
         ),
         "SUPABASE_PUBLISHABLE_KEY": os.getenv("SUPABASE_KEY", ""),
         "SUPABASE_SERVICE_KEY": os.getenv("SUPABASE_SERVICE_KEY", ""),
+        # Telegram + news
         "TELEGRAM_BOT_TOKEN": os.getenv("TELEGRAM_BOT_TOKEN", ""),
         "TELEGRAM_CHAT_ID": os.getenv("TELEGRAM_CHAT_ID", ""),
         "NEWSAPI_KEY": os.getenv("NEWSAPI_KEY", ""),

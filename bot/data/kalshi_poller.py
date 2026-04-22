@@ -66,7 +66,13 @@ class KalshiPoller:
             self._task = None
 
     def _should_simulate(self) -> bool:
-        return is_dry_run() or not ENV.get("KALSHI_API_KEY")
+        if is_dry_run():
+            return True
+        # v3 auth needs (api_key_id, private_key_path). Legacy v2
+        # (api_key + api_secret) also accepted for back-compat.
+        has_v3 = bool(ENV.get("KALSHI_API_KEY_ID") and ENV.get("KALSHI_PRIVATE_KEY_PATH"))
+        has_v2 = bool(ENV.get("KALSHI_API_KEY") and ENV.get("KALSHI_API_SECRET"))
+        return not (has_v3 or has_v2)
 
     async def _poll_loop(self) -> None:
         if not self._tickers:
@@ -115,7 +121,13 @@ class KalshiPoller:
         }
 
     async def _fetch(self, ticker: str) -> dict[str, Any] | None:
-        headers = {"Authorization": f"Bearer {ENV.get('KALSHI_API_KEY', '')}"}
+        # NOTE: v3 Kalshi auth requires RSA-signing each request with the
+        # PEM at KALSHI_PRIVATE_KEY_PATH. The signer is intentionally not
+        # wired yet — live Kalshi reads land when mode: live is flipped.
+        # For now we fall through to the legacy bearer header which some
+        # read-only endpoints still accept.
+        legacy_key = ENV.get("KALSHI_API_KEY", "")
+        headers = {"Authorization": f"Bearer {legacy_key}"} if legacy_key else {}
         url = f"{self.base_url}/markets/{ticker}/orderbook"
         t0 = time.time()
         try:

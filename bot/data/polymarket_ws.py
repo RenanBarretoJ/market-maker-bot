@@ -51,8 +51,9 @@ class PolymarketWSClient:
         self._stop.clear()
 
         if self._should_simulate():
-            log.info("Polymarket: dry-run simulator (no API key) for %d markets",
-                     len(self._market_ids))
+            reason = "dry_run" if is_dry_run() else "credentials missing"
+            log.info("Polymarket: simulator active (%s) for %d markets",
+                     reason, len(self._market_ids))
             self._sim_task = asyncio.create_task(
                 self._simulate_loop(), name="polymarket-sim"
             )
@@ -72,8 +73,18 @@ class PolymarketWSClient:
         self._sim_task = None
 
     def _should_simulate(self) -> bool:
-        # Simulate whenever we're in dry_run *or* when we have no API key.
-        return is_dry_run() or not ENV.get("POLYMARKET_API_KEY")
+        # Simulate whenever we're in dry_run OR when either leg of the
+        # 3-leg CLOB auth is missing (key/secret/passphrase). Public WS
+        # market data *technically* doesn't need auth, but if creds are
+        # incomplete we'd also fail on placing orders, so keeping one
+        # single gate avoids surprises when the user flips mode: live.
+        if is_dry_run():
+            return True
+        return not (
+            ENV.get("POLYMARKET_API_KEY")
+            and ENV.get("POLYMARKET_API_SECRET")
+            and ENV.get("POLYMARKET_API_PASSPHRASE")
+        )
 
     async def _run(self) -> None:
         attempts = 0
