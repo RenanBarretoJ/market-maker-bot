@@ -50,16 +50,18 @@ class SupabaseClient:
             log.warning("supabase health check failed: %s", exc)
             return False
 
+    # All tables are `_mm`-suffixed so the bot can share one Supabase
+    # project with the Kalshi directional-trading codebase without collisions.
     async def upsert_trades(self, trades: list[dict[str, Any]]) -> bool:
-        return await self._upsert("trades", [self._shape_trade(t) for t in trades],
+        return await self._upsert("trades_mm", [self._shape_trade(t) for t in trades],
                                   on_conflict="local_id")
 
     async def upsert_daily_pnl(self, records: list[dict[str, Any]]) -> bool:
-        return await self._upsert("daily_pnl", [self._shape_daily(r) for r in records],
+        return await self._upsert("daily_pnl_mm", [self._shape_daily(r) for r in records],
                                   on_conflict="date")
 
     async def upsert_risk_events(self, events: list[dict[str, Any]]) -> bool:
-        return await self._upsert("risk_events", [self._shape_event(e) for e in events],
+        return await self._upsert("risk_events_mm", [self._shape_event(e) for e in events],
                                   on_conflict="local_id")
 
     async def _upsert(
