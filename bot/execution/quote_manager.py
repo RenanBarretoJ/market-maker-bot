@@ -147,10 +147,11 @@ class QuoteManager:
 
         edge = ask - bid
 
-        # Kill switch check
-        latency_ms = book.get("received_at") and max(
-            0.0, (time.time() - book["received_at"]) * 1000
-        ) or 0.0
+        # Latency check is disabled until we wire a proper WS-heartbeat
+        # signal (Phase 6). `book age` is NOT latency — it's freshness of
+        # the last update, which for low-activity political markets can be
+        # seconds even though the feed is perfectly healthy.
+        latency_ms = 0.0
         daily_pnl = 0.0
         total_exposure = 0.0
         if self._positions is not None:

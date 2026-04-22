@@ -1,29 +1,26 @@
 bot:
-  mode: "dry_run"           # SEMPRE dry_run por padrao. Mudar para "live" manualmente.
+  mode: "dry_run"            # SEMPRE dry_run por padrao. Mudar para "live" manualmente.
   tick_interval: 1.0
   max_markets: 10
+  # Quando true, ignora o WS real e gera book fake. Util offline.
+  # Shadow mode = false AQUI + mode=dry_run + token_ids reais no config.
+  force_simulator: false
 
 platforms:
   polymarket:
     enabled: true
     markets:
-      - id: "BTC-15min-up"
-        category: "btc_15min"
-        description: "Bitcoin Up or Down - 15 min"
-      - id: "ETH-15min-up"
-        category: "eth_15min"
-        description: "Ethereum Up or Down - 15 min"
-      - id: "BTC-5min-up"
-        category: "btc_5min"
-        description: "Bitcoin Up or Down - 5 min"
-        tick_interval_override: 0.2
-        min_edge_override: 0.025
+      # Token_ids reais - shadow-mode test.
+      # Use `python scripts/list_polymarket_markets.py` para descobrir mais.
+      - id: "64575112906857627673396031002364315784778510108272214779568803819416675082435"
+        category: "politics"
+        description: "US x Iran permanent peace deal by April 30, 2026 (YES)"
+      - id: "22893138393795740138249503228269517733051888602506683062209713465144747482167"
+        category: "btc_monthly"
+        description: "Will Bitcoin reach $80,000 in April? (YES)"
   kalshi:
-    enabled: true
-    markets:
-      - id: "BTC-15MIN-KALSHI"
-        category: "btc_15min"
-        description: "Bitcoin 15min - Kalshi"
+    enabled: false           # desligado durante o shadow-mode test
+    markets: []
 
 pricing:
   # Calibrado para mercados binarios [0,1] (Polymarket/Kalshi).

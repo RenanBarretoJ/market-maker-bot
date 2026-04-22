@@ -51,7 +51,7 @@ class PolymarketWSClient:
         self._stop.clear()
 
         if self._should_simulate():
-            reason = "dry_run" if is_dry_run() else "credentials missing"
+            reason = self._simulate_reason()
             log.info("Polymarket: simulator active (%s) for %d markets",
                      reason, len(self._market_ids))
             self._sim_task = asyncio.create_task(
@@ -72,19 +72,37 @@ class PolymarketWSClient:
         self._task = None
         self._sim_task = None
 
+    def _simulate_reason(self) -> str:
+        if CONFIG.get("bot", {}).get("force_simulator", False):
+            return "bot.force_simulator=true"
+        if not self._market_ids:
+            return "no markets configured"
+        placeholders = [t for t in self._market_ids if not _looks_like_real_token_id(t)]
+        if placeholders:
+            return f"placeholder token_ids: {placeholders[:2]}"
+        return "unknown"
+
     def _should_simulate(self) -> bool:
-        # Simulate whenever we're in dry_run OR when either leg of the
-        # 3-leg CLOB auth is missing (key/secret/passphrase). Public WS
-        # market data *technically* doesn't need auth, but if creds are
-        # incomplete we'd also fail on placing orders, so keeping one
-        # single gate avoids surprises when the user flips mode: live.
-        if is_dry_run():
+        """Decide whether to use the real Polymarket WS or the local simulator.
+
+        Market-data simulation is NOT tied to dry_run anymore. We want the
+        "shadow mode" configuration: dry_run=True (no real orders) +
+        real WS feed (so markout tests see real price drift). The only
+        things that force the simulator:
+            - `bot.force_simulator: true` in config
+            - no token_ids configured
+            - token_ids that aren't real (placeholders like "BTC-15min-up")
+
+        Market-data subs are public; the public WS doesn't need the
+        CLOB API credentials.
+        """
+        if CONFIG.get("bot", {}).get("force_simulator", False):
             return True
-        return not (
-            ENV.get("POLYMARKET_API_KEY")
-            and ENV.get("POLYMARKET_API_SECRET")
-            and ENV.get("POLYMARKET_API_PASSPHRASE")
-        )
+        if not self._market_ids:
+            return True
+        if not all(_looks_like_real_token_id(tid) for tid in self._market_ids):
+            return True
+        return False
 
     async def _run(self) -> None:
         attempts = 0
@@ -137,11 +155,24 @@ class PolymarketWSClient:
         if not market_id:
             return None
 
+        # Polymarket returns book levels sorted by *size*, not by price —
+        # the best bid is max(price) across bids, best ask is min(price)
+        # across asks. Grabbing bids[0]/asks[0] blindly silently gives the
+        # wrong side of the book for most real markets.
         bids = m.get("bids") or []
         asks = m.get("asks") or []
-        best_bid = float(bids[0]["price"]) if bids else None
-        best_ask = float(asks[0]["price"]) if asks else None
+        best_bid = (
+            max((float(b["price"]) for b in bids if b.get("price")), default=None)
+            if bids else None
+        )
+        best_ask = (
+            min((float(a["price"]) for a in asks if a.get("price")), default=None)
+            if asks else None
+        )
         if best_bid is None or best_ask is None:
+            return None
+        if best_ask < best_bid:
+            # crossed book — almost certainly a partial update; skip.
             return None
         mid = (best_bid + best_ask) / 2.0
 
@@ -209,3 +240,12 @@ class PolymarketWSClient:
                 await result
         except Exception as exc:
             log.exception("Polymarket on_update raised: %s", exc)
+
+
+def _looks_like_real_token_id(token_id: str) -> bool:
+    """Polymarket asset_ids are uint256 values serialized as long decimal strings.
+
+    Real ones are ~77 digits; our config placeholders ('BTC-15min-up') are
+    short and contain non-digits. 20 digits is a conservative lower bound.
+    """
+    return isinstance(token_id, str) and token_id.isdigit() and len(token_id) >= 20

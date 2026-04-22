@@ -28,11 +28,20 @@ async def purge_sqlite() -> None:
     db = AsyncSQLiteDB()
     await db.init_db()
     conn = db._require()
-    for table in ("trades", "market_state", "daily_pnl", "risk_events"):
-        cur = await conn.execute(f"SELECT COUNT(*) FROM {table}")
-        count = (await cur.fetchone())[0]
-        await conn.execute(f"DELETE FROM {table}")
-        print(f"  sqlite {table:15s} -> removed {count} rows")
+    # Order matters: children with FK references to trades must be
+    # deleted before trades itself.
+    tables_in_order = (
+        "markouts", "trades", "market_state", "daily_pnl", "risk_events",
+    )
+    for table in tables_in_order:
+        try:
+            cur = await conn.execute(f"SELECT COUNT(*) FROM {table}")
+            count = (await cur.fetchone())[0]
+            await conn.execute(f"DELETE FROM {table}")
+            print(f"  sqlite {table:15s} -> removed {count} rows")
+        except Exception as exc:
+            # Table might not exist on old DBs; skip quietly.
+            print(f"  sqlite {table:15s} -> skipped ({exc})")
     await conn.commit()
     await db.close()
 
