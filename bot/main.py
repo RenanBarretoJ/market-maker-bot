@@ -43,6 +43,8 @@ from bot.risk.kill_switch import KillSwitch                 # noqa: E402
 from bot.utils.logger import get_logger                     # noqa: E402
 from bot.utils.telegram import TelegramAlerter              # noqa: E402
 from database.sqlite_db import AsyncSQLiteDB                # noqa: E402
+from database.supabase_client import SupabaseClient         # noqa: E402
+from database.sync_manager import SyncManager               # noqa: E402
 
 
 log = get_logger(__name__)
@@ -68,8 +70,9 @@ class Bot:
         self.event_guard = EventGuard(self.registry, db=self.db)
         self.ws = PolymarketWSClient()
 
-        self.sync_manager = None
-        self.broadcaster = None
+        self.supabase = SupabaseClient()
+        self.sync_manager = SyncManager(self.db, self.supabase)
+        self.broadcaster = None  # wired in attach_dashboard()
 
         self.quote_manager: QuoteManager | None = None
         self._stop = asyncio.Event()
@@ -91,6 +94,15 @@ class Bot:
         self._print_banner()
         await self.db.init_db()
         await self.telegram.start()
+        await self.sync_manager.start()
+
+        # Wire dashboard broadcaster if the module is importable.
+        try:
+            from dashboard.backend.main import attach_bot, get_broadcaster
+            attach_bot(self)
+            self.broadcaster = get_broadcaster()
+        except Exception as exc:  # pragma: no cover - dashboard optional
+            log.warning("dashboard backend not attached: %s", exc)
 
         markets = [m["id"] for m in self.registry.get_all_markets()]
         await self.telegram.send(
@@ -174,6 +186,8 @@ class Bot:
         if self.sync_manager is not None:
             with suppress(Exception):
                 await self.sync_manager.force_sync()
+            with suppress(Exception):
+                await self.sync_manager.stop()
         daily = await self.db.get_daily_pnl()
         await self.telegram.send(
             f"🔴 Bot parado | PnL final: ${float(daily.get('realized_pnl') or 0):.2f} | "

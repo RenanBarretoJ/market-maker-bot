@@ -1,0 +1,519 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Market Maker Bot · Dashboard</title>
+<script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+<style>
+  :root {
+    --bg: #0a0e1a;
+    --panel: #0f1520;
+    --border: #1a2535;
+    --text: #e3e8f0;
+    --muted: #8892a6;
+    --green: #10b981;
+    --red: #ef4444;
+    --yellow: #f59e0b;
+    --accent: #00d4ff;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; padding: 0; height: 100%; font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Courier New", monospace; background: var(--bg); color: var(--text); }
+  a { color: var(--accent); text-decoration: none; }
+  header { display: flex; align-items: center; justify-content: space-between; padding: 14px 24px; border-bottom: 1px solid var(--border); background: #070b14; position: sticky; top: 0; z-index: 10; }
+  header .brand { font-weight: 700; font-size: 18px; letter-spacing: 0.5px; }
+  header .brand small { color: var(--muted); font-weight: 400; margin-left: 8px; }
+  header .status { display: flex; align-items: center; gap: 14px; }
+  header .pill { padding: 4px 10px; border-radius: 6px; font-size: 12px; background: var(--panel); border: 1px solid var(--border); }
+  header .dot { width: 10px; height: 10px; border-radius: 50%; display: inline-block; margin-right: 6px; vertical-align: middle; }
+  header .dot.active { background: var(--green); box-shadow: 0 0 8px var(--green); }
+  header .dot.paused { background: var(--yellow); }
+  header .dot.kill { background: var(--red); }
+  header .dot.offline { background: var(--muted); }
+
+  .tabs { display: flex; gap: 4px; padding: 12px 24px 0; border-bottom: 1px solid var(--border); }
+  .tabs button { background: transparent; color: var(--muted); border: none; padding: 10px 18px; font: inherit; cursor: pointer; border-radius: 6px 6px 0 0; border-bottom: 2px solid transparent; }
+  .tabs button.active { color: var(--text); background: var(--panel); border-bottom: 2px solid var(--accent); }
+
+  .page { padding: 20px 24px 40px; }
+  .page.hidden { display: none; }
+
+  .grid4 { display: grid; grid-template-columns: repeat(4, 1fr); gap: 14px; margin-bottom: 14px; }
+  .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; margin-bottom: 14px; }
+  .grid3 { display: grid; grid-template-columns: repeat(3, 1fr); gap: 14px; margin-bottom: 14px; }
+  @media (max-width: 900px) {
+    .grid4, .grid3 { grid-template-columns: 1fr 1fr; }
+    .grid2 { grid-template-columns: 1fr; }
+  }
+
+  .card { background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 16px; }
+  .card h3 { margin: 0 0 6px; color: var(--muted); font-size: 12px; font-weight: 500; text-transform: uppercase; letter-spacing: 1px; }
+  .card .big { font-size: 28px; font-weight: 600; }
+  .card .big.green { color: var(--green); }
+  .card .big.red { color: var(--red); }
+  .card .big.accent { color: var(--accent); }
+  .card .subtle { color: var(--muted); font-size: 12px; margin-top: 4px; }
+
+  .chart-box { background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 14px; }
+  .chart-box h3 { margin: 0 0 8px; font-size: 14px; color: var(--muted); font-weight: 500; }
+  .chart-box canvas { max-height: 260px; }
+
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--border); }
+  th { color: var(--muted); font-weight: 500; text-transform: uppercase; font-size: 11px; letter-spacing: 0.5px; }
+  tbody tr:hover { background: #0c121d; }
+
+  .panel-header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px; }
+  .panel-header h3 { margin: 0; font-size: 14px; color: var(--muted); font-weight: 500; }
+  .scroll-200 { max-height: 200px; overflow-y: auto; }
+
+  .feed-line { padding: 6px 0; font-size: 12.5px; color: var(--text); border-bottom: 1px solid #131a27; }
+  .feed-line .ts { color: var(--muted); margin-right: 8px; }
+  .feed-line.alert .ts { color: var(--yellow); }
+  .feed-line .pos { color: var(--green); }
+  .feed-line .neg { color: var(--red); }
+
+  .controls { display: flex; gap: 10px; flex-wrap: wrap; }
+  .btn { padding: 10px 18px; border-radius: 6px; border: 1px solid var(--border); background: var(--panel); color: var(--text); cursor: pointer; font: inherit; }
+  .btn:hover { background: #13192a; }
+  .btn.pause { border-color: var(--yellow); color: var(--yellow); }
+  .btn.resume { border-color: var(--green); color: var(--green); }
+  .btn.kill { border-color: var(--red); color: var(--red); background: #1a0e10; }
+  .btn.reset { border-color: var(--muted); color: var(--muted); }
+
+  form label { display: block; color: var(--muted); font-size: 12px; margin-top: 8px; margin-bottom: 4px; }
+  form input, form select { background: #07101c; border: 1px solid var(--border); color: var(--text); padding: 8px 10px; border-radius: 6px; width: 100%; font: inherit; }
+  .row-inline { display: flex; gap: 10px; }
+  .row-inline > * { flex: 1; }
+</style>
+</head>
+<body>
+<header>
+  <div class="brand">MARKET MAKER BOT <small id="brand-mode">dry_run</small></div>
+  <div class="status">
+    <span class="pill"><span id="status-dot" class="dot offline"></span><span id="status-label">carregando...</span></span>
+    <span class="pill" id="now">--:--:--</span>
+  </div>
+</header>
+
+<nav class="tabs">
+  <button data-tab="overview" class="active">📊 Overview</button>
+  <button data-tab="performance">📈 Performance</button>
+  <button data-tab="backtesting">🔬 Backtesting</button>
+</nav>
+
+<section id="tab-overview" class="page">
+  <div class="grid4">
+    <div class="card"><h3>PnL Hoje</h3><div id="card-pnl-today" class="big accent">$0.00</div><div class="subtle" id="card-pnl-sub">—</div></div>
+    <div class="card"><h3>PnL Total</h3><div id="card-pnl-total" class="big accent">$0.00</div></div>
+    <div class="card"><h3>Fill Rate</h3><div id="card-fillrate" class="big accent">0%</div></div>
+    <div class="card"><h3>Mercados Ativos</h3><div id="card-markets" class="big accent">0</div></div>
+  </div>
+
+  <div class="grid2">
+    <div class="chart-box"><h3>Equity Curve 24h</h3><canvas id="chart-equity"></canvas></div>
+    <div class="chart-box"><h3>PnL por Hora</h3><canvas id="chart-pnl-hourly"></canvas></div>
+  </div>
+
+  <div class="card" style="margin-bottom: 14px;">
+    <div class="panel-header"><h3>Mercados</h3><span class="subtle" id="markets-updated"></span></div>
+    <div style="overflow-x: auto;">
+      <table id="markets-table">
+        <thead><tr>
+          <th>Mercado</th><th>Plataforma</th><th>Bid</th><th>Ask</th>
+          <th>Spread</th><th>Inventário</th><th>PnL</th><th>Status</th>
+        </tr></thead>
+        <tbody><tr><td colspan="8" style="color: var(--muted); text-align: center; padding: 16px;">Aguardando dados...</td></tr></tbody>
+      </table>
+    </div>
+  </div>
+
+  <div class="grid2">
+    <div class="card">
+      <div class="panel-header"><h3>Feed de Fills</h3></div>
+      <div id="feed-fills" class="scroll-200"></div>
+    </div>
+    <div class="card">
+      <div class="panel-header"><h3>Feed de Alertas</h3></div>
+      <div id="feed-alerts" class="scroll-200"></div>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="panel-header"><h3>Controles</h3></div>
+    <div class="controls">
+      <button class="btn pause" onclick="control('pause')">PAUSAR</button>
+      <button class="btn resume" onclick="control('resume')">RETOMAR</button>
+      <button class="btn kill" onclick="confirmKill()">KILL SWITCH</button>
+      <button class="btn reset" onclick="control('reset')">RESET KILL</button>
+    </div>
+  </div>
+</section>
+
+<section id="tab-performance" class="page hidden">
+  <div class="grid3">
+    <div class="card"><h3>Melhor Dia</h3><div id="perf-best" class="big green">—</div></div>
+    <div class="card"><h3>Pior Dia</h3><div id="perf-worst" class="big red">—</div></div>
+    <div class="card"><h3>Sequência Positiva</h3><div id="perf-streak" class="big accent">—</div></div>
+  </div>
+  <div class="grid2">
+    <div class="chart-box"><h3>PnL por Dia (últimos 30)</h3><canvas id="chart-daily"></canvas></div>
+    <div class="card">
+      <div class="panel-header"><h3>Ranking por Mercado</h3>
+        <select id="perf-filter" onchange="refreshPerformance()">
+          <option value="all">Todos</option>
+          <option value="polymarket">Polymarket</option>
+          <option value="kalshi">Kalshi</option>
+        </select>
+      </div>
+      <div style="overflow-x: auto;">
+        <table id="perf-markets">
+          <thead><tr><th>Mercado</th><th>Plataforma</th><th>Trades</th><th>PnL Total</th></tr></thead>
+          <tbody><tr><td colspan="4" style="color: var(--muted); text-align: center;">Sem dados</td></tr></tbody>
+        </table>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section id="tab-backtesting" class="page hidden">
+  <div class="grid2">
+    <div class="card">
+      <div class="panel-header"><h3>Novo Backtest</h3></div>
+      <form id="bt-form" onsubmit="runBacktest(event)">
+        <label>Mercado</label>
+        <select name="market_id" id="bt-market"><option>carregando...</option></select>
+        <div class="row-inline">
+          <div><label>Data início (YYYY-MM-DD)</label><input name="start_date" placeholder="2026-04-01"></div>
+          <div><label>Data fim</label><input name="end_date" placeholder="2026-04-20"></div>
+        </div>
+        <div class="row-inline">
+          <div><label>gamma</label><input name="gamma" value="0.1" type="number" step="0.01"></div>
+          <div><label>kappa</label><input name="kappa" value="1.5" type="number" step="0.1"></div>
+          <div><label>min_edge</label><input name="min_edge" value="0.03" type="number" step="0.005"></div>
+        </div>
+        <label><input type="checkbox" id="bt-optimize" style="width: auto; margin-right: 6px;"> Grid-search automático</label>
+        <div style="margin-top: 12px;"><button class="btn" type="submit">Rodar Backtest</button></div>
+      </form>
+      <div id="bt-result" style="margin-top: 14px; display: none;">
+        <div class="grid4">
+          <div class="card"><h3>PnL Total</h3><div id="bt-pnl" class="big accent">—</div></div>
+          <div class="card"><h3>Fill Rate</h3><div id="bt-fill" class="big accent">—</div></div>
+          <div class="card"><h3>Max Drawdown</h3><div id="bt-dd" class="big red">—</div></div>
+          <div class="card"><h3>Sharpe</h3><div id="bt-sharpe" class="big accent">—</div></div>
+        </div>
+        <div style="margin-top: 10px;"><button class="btn" onclick="applyBacktestParams()">Aplicar parâmetros ao bot</button></div>
+      </div>
+    </div>
+    <div class="chart-box"><h3>Equity Curve do Backtest</h3><canvas id="bt-chart"></canvas></div>
+  </div>
+
+  <div class="card" style="margin-top: 14px;">
+    <div class="panel-header"><h3>Top resultados por Sharpe</h3></div>
+    <div style="overflow-x: auto;">
+      <table id="bt-top">
+        <thead><tr>
+          <th>Mercado</th><th>Gamma</th><th>Kappa</th><th>min_edge</th>
+          <th>PnL</th><th>Sharpe</th><th>Max DD</th><th>Trades</th>
+        </tr></thead>
+        <tbody><tr><td colspan="8" style="color: var(--muted); text-align: center;">Rode um backtest para popular</td></tr></tbody>
+      </table>
+    </div>
+  </div>
+</section>
+
+<script>
+const API = '';
+const WS_URL = (location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/ws';
+let chartEquity = null, chartPnlHourly = null, chartDaily = null, chartBt = null;
+let lastBtParams = null;
+
+function fmtMoney(n) { const x = Number(n || 0); const s = (x >= 0 ? '+' : '-') + '$' + Math.abs(x).toFixed(2); return s; }
+function fmt4(n) { return n == null ? '—' : Number(n).toFixed(4); }
+function fmt2(n) { return n == null ? '—' : Number(n).toFixed(2); }
+function updateNow() { document.getElementById('now').textContent = new Date().toISOString().slice(11, 19) + ' UTC'; }
+function applyColor(el, v) { el.classList.remove('green', 'red', 'accent'); if (v > 0) el.classList.add('green'); else if (v < 0) el.classList.add('red'); else el.classList.add('accent'); }
+
+async function refreshMetrics() {
+  try {
+    const r = await fetch(API + '/api/metrics'); const j = await r.json();
+    const ptoday = document.getElementById('card-pnl-today');
+    ptoday.textContent = fmtMoney(j.pnl_today); applyColor(ptoday, j.pnl_today);
+    const ptotal = document.getElementById('card-pnl-total');
+    ptotal.textContent = fmtMoney(j.pnl_total); applyColor(ptotal, j.pnl_total);
+    document.getElementById('card-fillrate').textContent = Number(j.fill_rate || 0).toFixed(1) + '%';
+    document.getElementById('card-markets').textContent = j.markets_active ?? 0;
+    document.getElementById('card-pnl-sub').textContent = 'trades: ' + (j.num_trades ?? 0);
+    setStatus(j.status, j.mode);
+    renderEquity(j.equity_curve || []);
+    renderHourly(j.equity_curve || []);
+  } catch (e) { console.warn('metrics err', e); setStatus('offline', '—'); }
+}
+
+async function refreshMarkets() {
+  try {
+    const r = await fetch(API + '/api/markets'); const j = await r.json();
+    const tbody = document.querySelector('#markets-table tbody');
+    if (!j.markets || !j.markets.length) {
+      tbody.innerHTML = '<tr><td colspan="8" style="color: var(--muted); text-align: center; padding: 16px;">Sem dados</td></tr>';
+      return;
+    }
+    tbody.innerHTML = j.markets.map(m => `<tr>
+      <td>${m.market_id}</td>
+      <td>${m.platform}</td>
+      <td>${fmt4(m.bid)}</td>
+      <td>${fmt4(m.ask)}</td>
+      <td>${fmt4(m.spread)}</td>
+      <td>${fmt2(m.inventory)}</td>
+      <td style="color: ${(m.unrealized_pnl || 0) >= 0 ? 'var(--green)' : 'var(--red)'}">${fmtMoney(m.unrealized_pnl)}</td>
+      <td>${m.status}</td>
+    </tr>`).join('');
+    document.getElementById('markets-updated').textContent = 'atualizado ' + new Date().toLocaleTimeString();
+  } catch (e) { console.warn('markets err', e); }
+}
+
+async function refreshTrades() {
+  try {
+    const r = await fetch(API + '/api/trades?limit=50'); const j = await r.json();
+    const target = document.getElementById('feed-fills');
+    target.innerHTML = (j.trades || []).map(t => {
+      const ts = (t.executed_at || '').slice(11, 19);
+      const pnl = t.pnl == null ? '' : (' | ' + fmtMoney(t.pnl));
+      return `<div class="feed-line"><span class="ts">${ts}</span>${t.market_id} ${t.side} $${Number(t.size).toFixed(0)} @ ${Number(t.price).toFixed(4)}${pnl}</div>`;
+    }).join('') || '<div class="feed-line" style="color: var(--muted);">sem fills ainda</div>';
+  } catch (e) { console.warn('trades err', e); }
+}
+
+async function refreshPerformance() {
+  try {
+    const r = await fetch(API + '/api/performance/daily?days=30'); const j = await r.json();
+    const hist = (j.history || []).slice().reverse();
+    const labels = hist.map(h => h.date);
+    const data = hist.map(h => Number(h.realized_pnl || 0));
+    if (chartDaily) chartDaily.destroy();
+    const ctx = document.getElementById('chart-daily');
+    if (ctx) {
+      chartDaily = new Chart(ctx, {
+        type: 'bar',
+        data: { labels, datasets: [{ label: 'PnL diário', data, backgroundColor: data.map(v => v >= 0 ? '#10b981' : '#ef4444') }] },
+        options: chartOpts(),
+      });
+    }
+    if (data.length) {
+      const best = Math.max(...data), worst = Math.min(...data);
+      document.getElementById('perf-best').textContent = fmtMoney(best);
+      document.getElementById('perf-worst').textContent = fmtMoney(worst);
+      let streak = 0; for (let i = data.length - 1; i >= 0 && data[i] > 0; i--) streak++;
+      document.getElementById('perf-streak').textContent = streak + 'd';
+    }
+  } catch (e) { console.warn('perf err', e); }
+}
+
+function chartOpts() {
+  return {
+    animation: false,
+    responsive: true,
+    maintainAspectRatio: false,
+    plugins: { legend: { display: false } },
+    scales: {
+      x: { ticks: { color: '#8892a6' }, grid: { color: '#1a2535' } },
+      y: { ticks: { color: '#8892a6' }, grid: { color: '#1a2535' } },
+    },
+  };
+}
+
+function renderEquity(points) {
+  const ctx = document.getElementById('chart-equity');
+  if (!ctx) return;
+  const labels = points.map(p => (p.ts || '').slice(11, 19));
+  const data = points.map(p => Number(p.pnl || 0));
+  if (!chartEquity) {
+    chartEquity = new Chart(ctx, {
+      type: 'line',
+      data: { labels, datasets: [{ label: 'Equity', data, borderColor: '#00d4ff', backgroundColor: 'rgba(0,212,255,0.08)', tension: 0.25, pointRadius: 0 }] },
+      options: chartOpts(),
+    });
+  } else {
+    chartEquity.data.labels = labels;
+    chartEquity.data.datasets[0].data = data;
+    chartEquity.update('none');
+  }
+}
+
+function renderHourly(points) {
+  const ctx = document.getElementById('chart-pnl-hourly');
+  if (!ctx) return;
+  const buckets = {};
+  for (const p of points) {
+    const hr = (p.ts || '').slice(11, 13);
+    buckets[hr] = Number(p.pnl || 0);
+  }
+  const labels = Object.keys(buckets).sort();
+  const deltas = labels.map((h, i) => i === 0 ? buckets[h] : buckets[h] - buckets[labels[i - 1]]);
+  if (!chartPnlHourly) {
+    chartPnlHourly = new Chart(ctx, {
+      type: 'bar',
+      data: { labels, datasets: [{ label: 'PnL', data: deltas, backgroundColor: deltas.map(v => v >= 0 ? '#10b981' : '#ef4444') }] },
+      options: chartOpts(),
+    });
+  } else {
+    chartPnlHourly.data.labels = labels;
+    chartPnlHourly.data.datasets[0].data = deltas;
+    chartPnlHourly.data.datasets[0].backgroundColor = deltas.map(v => v >= 0 ? '#10b981' : '#ef4444');
+    chartPnlHourly.update('none');
+  }
+}
+
+function setStatus(status, mode) {
+  const dot = document.getElementById('status-dot');
+  const label = document.getElementById('status-label');
+  const modeEl = document.getElementById('brand-mode');
+  dot.className = 'dot ' + (status || 'offline');
+  label.textContent = status ? status.toUpperCase() : 'OFFLINE';
+  if (mode) modeEl.textContent = mode;
+}
+
+async function control(action) {
+  try {
+    await fetch(API + '/api/control', { method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({action}) });
+    pushAlert('Comando enviado: ' + action);
+    setTimeout(refreshMetrics, 400);
+  } catch (e) { pushAlert('Falha ao enviar comando: ' + action); }
+}
+function confirmKill() {
+  if (confirm('Tem certeza? Isso cancela todas as ordens e trava o bot.')) control('kill');
+}
+
+function pushAlert(text) {
+  const feed = document.getElementById('feed-alerts');
+  const ts = new Date().toISOString().slice(11, 19);
+  feed.insertAdjacentHTML('afterbegin', `<div class="feed-line alert"><span class="ts">${ts}</span> ${text}</div>`);
+}
+function pushFill(f) {
+  const feed = document.getElementById('feed-fills');
+  const ts = (f.ts || '').slice(11, 19);
+  const pnl = f.pnl == null ? '' : (' | ' + fmtMoney(f.pnl));
+  feed.insertAdjacentHTML('afterbegin', `<div class="feed-line"><span class="ts">${ts}</span> ${f.market_id} ${f.side} $${Number(f.size).toFixed(0)} @ ${Number(f.price).toFixed(4)}${pnl}</div>`);
+}
+
+function connectWS() {
+  let ws;
+  try { ws = new WebSocket(WS_URL); } catch (e) { setTimeout(connectWS, 3000); return; }
+  ws.onopen = () => console.log('ws open');
+  ws.onmessage = (ev) => {
+    try {
+      const m = JSON.parse(ev.data);
+      if (m.type === 'fill') { pushFill(m.data); refreshMetrics(); }
+      else if (m.type === 'alert') pushAlert(m.data.message || JSON.stringify(m.data));
+      else if (m.type === 'status_change') pushAlert('Status: ' + JSON.stringify(m.data));
+    } catch (e) {}
+  };
+  ws.onclose = () => setTimeout(connectWS, 3000);
+  ws.onerror = () => ws.close();
+}
+
+document.querySelectorAll('.tabs button').forEach(btn => {
+  btn.addEventListener('click', () => {
+    document.querySelectorAll('.tabs button').forEach(b => b.classList.remove('active'));
+    btn.classList.add('active');
+    const tab = btn.dataset.tab;
+    document.querySelectorAll('.page').forEach(p => p.classList.add('hidden'));
+    document.getElementById('tab-' + tab).classList.remove('hidden');
+    if (tab === 'performance') refreshPerformance();
+    if (tab === 'backtesting') loadMarketOptions();
+  });
+});
+
+async function loadMarketOptions() {
+  try {
+    const r = await fetch(API + '/api/markets'); const j = await r.json();
+    const select = document.getElementById('bt-market');
+    select.innerHTML = (j.markets || []).map(m => `<option value="${m.market_id}">${m.market_id} (${m.platform})</option>`).join('') || '<option>Nenhum</option>';
+    await refreshBacktestTop();
+  } catch (e) {}
+}
+
+async function refreshBacktestTop() {
+  try {
+    const r = await fetch(API + '/api/backtest/results'); const j = await r.json();
+    const tbody = document.querySelector('#bt-top tbody');
+    if (!j.results || !j.results.length) {
+      tbody.innerHTML = '<tr><td colspan="8" style="color: var(--muted); text-align: center;">sem resultados</td></tr>';
+      return;
+    }
+    tbody.innerHTML = j.results.map(r => `<tr>
+      <td>${r.market_id}</td>
+      <td>${Number(r.gamma).toFixed(2)}</td>
+      <td>${Number(r.kappa).toFixed(2)}</td>
+      <td>${Number(r.min_edge).toFixed(3)}</td>
+      <td>${fmtMoney(r.total_pnl)}</td>
+      <td>${Number(r.sharpe_ratio).toFixed(2)}</td>
+      <td>${fmtMoney(r.max_drawdown)}</td>
+      <td>${r.num_trades}</td>
+    </tr>`).join('');
+  } catch (e) {}
+}
+
+async function runBacktest(ev) {
+  ev.preventDefault();
+  const f = ev.target;
+  const body = {
+    market_id: f.market_id.value,
+    start_date: f.start_date.value || null,
+    end_date: f.end_date.value || null,
+    gamma: parseFloat(f.gamma.value) || null,
+    kappa: parseFloat(f.kappa.value) || null,
+    min_edge: parseFloat(f.min_edge.value) || null,
+    optimize: document.getElementById('bt-optimize').checked,
+  };
+  const r = await fetch(API + '/api/backtest/run', {
+    method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body),
+  });
+  const j = await r.json();
+  if (!j.ok) { alert('Backtest falhou: ' + (j.error || '?')); return; }
+  const res = j.optimize ? (j.result.best || j.result) : j.result;
+  lastBtParams = {
+    gamma: res.gamma ?? body.gamma,
+    kappa: res.kappa ?? body.kappa,
+    min_edge: res.min_edge ?? body.min_edge,
+  };
+  document.getElementById('bt-result').style.display = 'block';
+  const pnl = document.getElementById('bt-pnl');
+  pnl.textContent = fmtMoney(res.total_pnl); applyColor(pnl, res.total_pnl);
+  document.getElementById('bt-fill').textContent = Number(res.fill_rate || 0).toFixed(1) + '%';
+  document.getElementById('bt-dd').textContent = fmtMoney(res.max_drawdown || 0);
+  document.getElementById('bt-sharpe').textContent = Number(res.sharpe_ratio || 0).toFixed(2);
+  const ctx = document.getElementById('bt-chart');
+  if (ctx && res.equity_curve) {
+    const labels = res.equity_curve.map((_, i) => i);
+    const data = res.equity_curve.map(p => p.pnl);
+    if (chartBt) chartBt.destroy();
+    chartBt = new Chart(ctx, {
+      type: 'line',
+      data: { labels, datasets: [{ label: 'Backtest equity', data, borderColor: '#00d4ff', backgroundColor: 'rgba(0,212,255,0.08)', tension: 0.2, pointRadius: 0 }] },
+      options: chartOpts(),
+    });
+  }
+  await refreshBacktestTop();
+}
+
+async function applyBacktestParams() {
+  if (!lastBtParams) return;
+  const r = await fetch(API + '/api/config/update', {
+    method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(lastBtParams),
+  });
+  const j = await r.json();
+  if (j.ok) alert('Parâmetros aplicados: gamma=' + lastBtParams.gamma + ' kappa=' + lastBtParams.kappa + ' min_edge=' + lastBtParams.min_edge);
+}
+
+// init
+updateNow();
+refreshMetrics(); refreshMarkets(); refreshTrades();
+setInterval(updateNow, 1000);
+setInterval(refreshMetrics, 5000);
+setInterval(refreshMarkets, 5000);
+setInterval(refreshTrades, 10000);
+connectWS();
+</script>
+</body>
+</html>

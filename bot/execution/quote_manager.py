@@ -238,6 +238,23 @@ class QuoteManager:
         log.info("FILL simulado: %s %s $%.2f @ %.4f (pnl=%+.4f)",
                  market_id, side, size, price, pnl)
 
+        # Roll up today's PnL + trade count so the dashboard/kill-switch see it.
+        if self._positions is not None:
+            total_realized = float(self._positions.get_realized_pnl())
+            total_trades = sum(
+                snap["trades"] for snap in self._positions.snapshot().values()
+            )
+            try:
+                await self._db.update_daily_pnl(
+                    realized_pnl=total_realized,
+                    num_trades=int(total_trades),
+                    fill_rate=sum(self.all_fill_rates().values()) / max(
+                        len(self._quotes_placed), 1
+                    ),
+                )
+            except Exception as exc:  # pragma: no cover - defensive
+                log.exception("daily pnl upsert failed: %s", exc)
+
         if self._broadcaster is not None:
             try:
                 await self._broadcaster.broadcast("fill", {
