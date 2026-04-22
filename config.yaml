@@ -26,10 +26,14 @@ platforms:
         description: "Bitcoin 15min - Kalshi"
 
 pricing:
-  gamma: 0.1
-  kappa: 1.5
-  min_edge: 0.03
-  default_order_size: 10
+  # Calibrado para mercados binarios [0,1] (Polymarket/Kalshi).
+  # (2/gamma) * ln(1 + gamma/kappa) = half-spread base:
+  #   gamma=0.2, kappa=80 => half-spread ~0.025 => spread ~5 cents.
+  # Ajuste fino sai do backtest (Fase 5).
+  gamma: 0.2
+  kappa: 80
+  min_edge: 0.02             # 2 cents minimos (cobre ~1c de fee por lado)
+  default_order_size: 10     # USDC por ordem
 
 risk:
   max_daily_loss: -200

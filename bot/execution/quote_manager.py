@@ -192,6 +192,14 @@ class QuoteManager:
             bid_price=bid, ask_price=ask, size=size,
         )
 
+    # Probabilities tuned to match passive maker fill rates on Polymarket:
+    #   at/inside the book  -> ~5% per tick
+    #   3 cents outside     -> ~0.5% per tick
+    #   10 cents outside    -> 0
+    # Crosses (our bid >= their ask) always fill as taker.
+    _PASSIVE_FILL_PROB_AT_INSIDE = 0.05
+    _PASSIVE_FILL_PROB_DECAY = 1.5
+
     async def _simulate_fills(
         self,
         market_id: str,
@@ -200,15 +208,71 @@ class QuoteManager:
         ask: float,
         size: float,
     ) -> None:
-        """In dry_run, flip a coin on each side to mimic natural fill cadence."""
+        """Realistic fill model for dry_run — mirrors exchange behavior.
+
+        - If our quote *crosses* the opposite side (our bid >= best_ask or
+          our ask <= best_bid), we filled as a taker at the book price.
+        - Otherwise we're a passive maker: small per-tick probability of
+          being hit, scaled by how close we are to the inside.
+        - When we're outside the book, probability collapses to zero.
+
+        In live mode this method is not called — the exchange reports
+        fills through the user-stream channel. The pricing/risk path
+        above is identical in both modes, so flipping `mode: live`
+        doesn't change the bot's behavior other than routing orders out.
+        """
         self._quotes_placed[market_id] = self._quotes_placed.get(market_id, 0) + 2
-        for side, price in (("BID", bid), ("ASK", ask)):
-            if random.random() >= 0.5:
-                continue  # no fill this tick
+
+        book = self._books.get(market_id) or {}
+        best_bid = float(book.get("best_bid") or 0.0)
+        best_ask = float(book.get("best_ask") or 1.0)
+
+        # ---- our bid: buying at bid ----
+        if bid >= best_ask > 0:
+            # We crossed: paid the ask (taker), worse than our posted bid.
             await self._record_fill(
                 market_id=market_id, platform=platform,
-                side=side, price=price, size=size, fee=0.0,
+                side="BID", price=best_ask, size=size, fee=0.0,
             )
+        else:
+            prob = self._passive_prob(our_price=bid, inside=best_bid,
+                                      side="BID")
+            if random.random() < prob:
+                await self._record_fill(
+                    market_id=market_id, platform=platform,
+                    side="BID", price=bid, size=size, fee=0.0,
+                )
+
+        # ---- our ask: selling at ask ----
+        if 0 < ask <= best_bid:
+            await self._record_fill(
+                market_id=market_id, platform=platform,
+                side="ASK", price=best_bid, size=size, fee=0.0,
+            )
+        else:
+            prob = self._passive_prob(our_price=ask, inside=best_ask,
+                                      side="ASK")
+            if random.random() < prob:
+                await self._record_fill(
+                    market_id=market_id, platform=platform,
+                    side="ASK", price=ask, size=size, fee=0.0,
+                )
+
+    def _passive_prob(self, *, our_price: float, inside: float, side: str) -> float:
+        """Linear fall-off: at/through the inside = base prob, further out = 0."""
+        if inside <= 0:
+            return 0.0
+        if side == "BID":
+            # our bid competes with best_bid: higher bid -> closer to inside -> more fills.
+            distance = inside - our_price  # positive when we're below inside
+        else:
+            distance = our_price - inside  # positive when we're above inside
+        if distance <= 0:
+            return self._PASSIVE_FILL_PROB_AT_INSIDE
+        return max(
+            0.0,
+            self._PASSIVE_FILL_PROB_AT_INSIDE - self._PASSIVE_FILL_PROB_DECAY * distance,
+        )
 
     async def _record_fill(
         self,

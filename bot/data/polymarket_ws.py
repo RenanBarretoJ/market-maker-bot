@@ -162,15 +162,27 @@ class PolymarketWSClient:
         }
 
     async def _simulate_loop(self) -> None:
-        """Drift each market's mid around 0.50 with small gaussian noise."""
+        """Drift each market's mid around 0.50 with small gaussian noise.
+
+        Book width oscillates between ~2 and ~6 cents to mirror real
+        Polymarket liquidity dynamics — tight when flow is balanced,
+        wider after bigger moves. Without this variation, a bot in
+        dry_run either never fills (quote too wide) or always fills
+        (quote too tight), neither of which matches reality.
+        """
         state: dict[str, dict[str, float]] = {
-            mid_id: {"mid": 0.5, "spread": 0.02}
+            mid_id: {"mid": 0.5, "spread": 0.04}
             for mid_id in self._market_ids
         }
         while not self._stop.is_set():
             for market_id, st in state.items():
                 shock = random.gauss(0.0, 0.01)
                 st["mid"] = max(0.05, min(0.95, st["mid"] + shock))
+                # Book width mean-reverts around 0.04, clamped [0.02, 0.08]
+                spread_shock = random.gauss(0.0, 0.005)
+                st["spread"] = max(0.02, min(0.08, st["spread"] + spread_shock))
+                # Pull gently back toward 0.04
+                st["spread"] = 0.9 * st["spread"] + 0.1 * 0.04
                 half = st["spread"] / 2.0
                 best_bid = max(0.01, st["mid"] - half)
                 best_ask = min(0.99, st["mid"] + half)

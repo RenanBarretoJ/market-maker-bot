@@ -108,8 +108,11 @@ class KalshiPoller:
                 await self._emit(update)
 
     def _simulate(self, ticker: str) -> dict[str, Any]:
-        st = self._sim_state.setdefault(ticker, {"mid": 0.5, "spread": 0.03})
+        st = self._sim_state.setdefault(ticker, {"mid": 0.5, "spread": 0.04})
         st["mid"] = max(0.05, min(0.95, st["mid"] + random.gauss(0.0, 0.01)))
+        # Book width mean-reverts around 4c, clamped [2c, 8c] — same as Polymarket sim.
+        st["spread"] = max(0.02, min(0.08, st["spread"] + random.gauss(0.0, 0.005)))
+        st["spread"] = 0.9 * st["spread"] + 0.1 * 0.04
         half = st["spread"] / 2.0
         self.last_latency_ms = random.uniform(50.0, 120.0)
         return {
