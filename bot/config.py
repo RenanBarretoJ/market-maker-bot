@@ -32,7 +32,15 @@ def _load_env() -> dict[str, str]:
         "KALSHI_API_KEY": os.getenv("KALSHI_API_KEY", ""),
         "KALSHI_API_SECRET": os.getenv("KALSHI_API_SECRET", ""),
         "SUPABASE_URL": os.getenv("SUPABASE_URL", ""),
-        "SUPABASE_KEY": os.getenv("SUPABASE_KEY", ""),
+        # Writes need service_role (bypasses RLS). Fall back to SUPABASE_KEY
+        # if the service key isn't set, so publishable-only setups still work
+        # for read-only/anon-allowed tables.
+        "SUPABASE_KEY": (
+            os.getenv("SUPABASE_SERVICE_KEY")
+            or os.getenv("SUPABASE_KEY", "")
+        ),
+        "SUPABASE_PUBLISHABLE_KEY": os.getenv("SUPABASE_KEY", ""),
+        "SUPABASE_SERVICE_KEY": os.getenv("SUPABASE_SERVICE_KEY", ""),
         "TELEGRAM_BOT_TOKEN": os.getenv("TELEGRAM_BOT_TOKEN", ""),
         "TELEGRAM_CHAT_ID": os.getenv("TELEGRAM_CHAT_ID", ""),
         "NEWSAPI_KEY": os.getenv("NEWSAPI_KEY", ""),
