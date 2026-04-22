@@ -294,9 +294,19 @@ class QuoteManager:
             self._inv.update(market_id, side, size)
             pnl = 0.0
 
+        # Snapshot the mid at fill time so the MarkoutRecorder can measure
+        # post-fill price drift later. None if the book is empty.
+        book = self._books.get(market_id) or {}
+        fill_mid = (
+            (float(book["best_bid"]) + float(book["best_ask"])) / 2.0
+            if book.get("best_bid") is not None and book.get("best_ask") is not None
+            else book.get("mid")
+        )
+
         trade_id = await self._db.insert_trade(
             market_id=market_id, platform=platform, side=side,
             price=price, size=size, fee=fee, pnl=pnl if pnl != 0 else None,
+            fill_mid=fill_mid,
         )
         self._quotes_filled[market_id] = self._quotes_filled.get(market_id, 0) + 1
         log.info("FILL simulado: %s %s $%.2f @ %.4f (pnl=%+.4f)",

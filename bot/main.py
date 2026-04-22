@@ -30,6 +30,7 @@ with suppress(Exception):
 with suppress(Exception):
     sys.stderr.reconfigure(encoding="utf-8")
 
+from bot.analysis.markout_recorder import MarkoutRecorder   # noqa: E402
 from bot.config import CONFIG, PROJECT_ROOT, mode          # noqa: E402
 from bot.data.kalshi_poller import KalshiPoller             # noqa: E402
 from bot.data.market_registry import MarketRegistry         # noqa: E402
@@ -86,6 +87,7 @@ class Bot:
 
         self.supabase = SupabaseClient()
         self.sync_manager = SyncManager(self.db, self.supabase)
+        self.markout_recorder = MarkoutRecorder(self.db)
         self.broadcaster = None  # wired in attach_dashboard()
         self.dashboard_server: Any = None  # uvicorn.Server handle
 
@@ -110,6 +112,7 @@ class Bot:
         await self.db.init_db()
         await self.telegram.start()
         await self.sync_manager.start()
+        await self.markout_recorder.start()
 
         # Wire dashboard broadcaster + start uvicorn in-process so the user
         # only has to run `python bot/main.py`. Running in the same process
@@ -234,6 +237,7 @@ class Bot:
         await self.ws.stop()
         await self.kalshi.stop()
         await self.news_monitor.stop()
+        await self.markout_recorder.stop()
         for t in self._tasks:
             t.cancel()
         for t in self._tasks:

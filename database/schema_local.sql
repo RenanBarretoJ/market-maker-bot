@@ -7,6 +7,7 @@ CREATE TABLE IF NOT EXISTS trades (
     size REAL NOT NULL,
     fee REAL DEFAULT 0,
     pnl REAL,
+    fill_mid REAL,                -- mid snapshot at fill time (used for markout)
     executed_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
     synced INTEGER DEFAULT 0
 );
@@ -39,6 +40,27 @@ CREATE TABLE IF NOT EXISTS risk_events (
     occurred_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
     synced INTEGER DEFAULT 0
 );
+
+-- Markouts: adverse-selection measurement. Each row says "this fill looked
+-- like X dollars of edge after N seconds vs the prevailing mid". Consistently
+-- negative markouts => we are the toxic side of every trade (bad).
+CREATE TABLE IF NOT EXISTS markouts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    trade_id INTEGER NOT NULL REFERENCES trades(id),
+    market_id TEXT NOT NULL,
+    horizon_seconds INTEGER NOT NULL,
+    mid_at_horizon REAL NOT NULL,
+    markout REAL NOT NULL,             -- signed price units (mid_tN - fill_price for BID)
+    markout_pnl REAL NOT NULL,         -- markout * size (dollars)
+    drift REAL NOT NULL,               -- signed price units (mid_tN - mid_t0), side-adjusted
+    computed_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    synced INTEGER DEFAULT 0,
+    UNIQUE(trade_id, horizon_seconds)
+);
+
+CREATE INDEX IF NOT EXISTS idx_markouts_trade_id ON markouts(trade_id);
+CREATE INDEX IF NOT EXISTS idx_markouts_market ON markouts(market_id);
+CREATE INDEX IF NOT EXISTS idx_markouts_synced ON markouts(synced);
 
 CREATE TABLE IF NOT EXISTS backtest_results (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
