@@ -1,94 +1,65 @@
-"""Rolling realized-volatility estimator.
+"""Rolling volatility estimator.
 
-Maintains one window per token_id and returns the realized sigma (stdev
-of log-returns) scaled to the configured `window_seconds` horizon. Used
-by the Stoikov pricer as the `sigma` input. Kept in-memory only; on
-restart it re-learns from the WebSocket stream.
+Keeps up to 1000 most recent mid-price observations per market and
+reports sigma as the stdev of log-returns, scaled to match the
+`window_hours` parameter that Stoikov consumes. When we have fewer than
+30 observations we return a conservative default (`0.05` per hour) so
+the pricer keeps producing sane quotes instead of collapsing the spread.
 """
 from __future__ import annotations
 
 import math
-import time
 from collections import deque
-from dataclasses import dataclass, field
-from decimal import Decimal
 from typing import Deque
 
-from bot.config import VolatilityConfig, get_config
+import numpy as np
 
 
-@dataclass
-class _Sample:
-    ts: float
-    price: float
+DEFAULT_SIGMA = 0.05
+MIN_SAMPLES = 30
 
 
-@dataclass
-class _State:
-    samples: Deque[_Sample] = field(default_factory=deque)
-    sigma: Decimal = Decimal("0")
+class VolatilityCalculator:
+    """Rolling stdev of log-returns, per market_id."""
 
+    def __init__(self, max_history: int = 1000) -> None:
+        self._history: dict[str, Deque[float]] = {}
+        self._max_history = int(max_history)
 
-class VolatilityEstimator:
-    """Rolling stdev of log-returns over `window_seconds`, per token."""
+    def update(self, market_id: str, price: float) -> None:
+        price = float(price)
+        if price <= 0 or not math.isfinite(price):
+            return
+        buf = self._history.get(market_id)
+        if buf is None:
+            buf = deque(maxlen=self._max_history)
+            self._history[market_id] = buf
+        buf.append(price)
 
-    def __init__(self, config: VolatilityConfig | None = None) -> None:
-        self._cfg = config or get_config().volatility
-        self._state: dict[str, _State] = {}
+    def get_sigma(self, market_id: str, window_hours: float = 24.0) -> float:
+        """Return sigma for the configured window. Defaults to 0.05 if sparse."""
+        buf = self._history.get(market_id)
+        if buf is None or len(buf) < MIN_SAMPLES:
+            return DEFAULT_SIGMA
 
-    def update(self, token_id: str, price: Decimal | float) -> Decimal:
-        """Add a new observation and return the updated sigma."""
-        price_f = float(price)
-        if price_f <= 0 or not math.isfinite(price_f):
-            return self.get(token_id)
+        prices = np.asarray(buf, dtype=np.float64)
+        if np.any(prices <= 0):
+            return DEFAULT_SIGMA
+        log_returns = np.diff(np.log(prices))
+        if log_returns.size < 2:
+            return DEFAULT_SIGMA
 
-        now = time.time()
-        state = self._state.setdefault(token_id, _State())
-        state.samples.append(_Sample(ts=now, price=price_f))
+        sigma = float(np.std(log_returns, ddof=1))
+        if not math.isfinite(sigma) or sigma <= 0:
+            return DEFAULT_SIGMA
+        return sigma
 
-        cutoff = now - float(self._cfg.window_seconds)
-        while state.samples and state.samples[0].ts < cutoff:
-            state.samples.popleft()
+    def history_size(self, market_id: str) -> int:
+        buf = self._history.get(market_id)
+        return 0 if buf is None else len(buf)
 
-        if len(state.samples) < 3:
-            return state.sigma
-
-        prices = [s.price for s in state.samples]
-        returns: list[float] = []
-        for i in range(1, len(prices)):
-            prev, curr = prices[i - 1], prices[i]
-            if prev <= 0 or curr <= 0:
-                continue
-            returns.append(math.log(curr / prev))
-
-        if len(returns) < 2:
-            return state.sigma
-
-        mean = sum(returns) / len(returns)
-        var = sum((r - mean) ** 2 for r in returns) / (len(returns) - 1)
-        sigma = math.sqrt(var)
-
-        sigma_dec = Decimal(str(sigma))
-        sigma_dec = _clip(sigma_dec, self._cfg.min_sigma, self._cfg.max_sigma)
-        state.sigma = sigma_dec
-        return sigma_dec
-
-    def get(self, token_id: str) -> Decimal:
-        state = self._state.get(token_id)
-        if state is None or state.sigma == Decimal("0"):
-            return self._cfg.min_sigma
-        return state.sigma
-
-    def reset(self, token_id: str | None = None) -> None:
-        if token_id is None:
-            self._state.clear()
+    def reset(self, market_id: str | None = None) -> None:
+        if market_id is None:
+            self._history.clear()
         else:
-            self._state.pop(token_id, None)
-
-
-def _clip(value: Decimal, lo: Decimal, hi: Decimal) -> Decimal:
-    if value < lo:
-        return lo
-    if value > hi:
-        return hi
-    return value
+            self._history.pop(market_id, None)

@@ -1,135 +1,79 @@
-"""Unit tests for the kill switch risk module."""
+"""Unit tests for the kill switch."""
 from __future__ import annotations
-
-from decimal import Decimal
 
 import pytest
 
-from bot.config import RiskConfig
 from bot.risk.kill_switch import KillSwitch
 
 
-def _cfg(**overrides) -> RiskConfig:
-    base = dict(
-        daily_loss_limit=Decimal("-50"),
-        max_drawdown=Decimal("-100"),
-        max_inventory_usd=Decimal("500"),
-        max_latency_ms=2000,
-        cooldown_seconds=60,
-    )
-    base.update(overrides)
-    return RiskConfig(**base)
+def _cfg(**overrides) -> dict:
+    risk = {
+        "max_daily_loss": -200.0,
+        "max_total_exposure": 500.0,
+        "max_per_market": 50.0,
+        "max_latency_ms": 2000,
+        "pre_expiry_pause_hours": 48,
+        "news_pause_seconds": 60,
+    }
+    risk.update(overrides)
+    return {"risk": risk}
 
 
-def test_ok_within_all_limits():
+def test_inactive_when_all_within_limits():
     ks = KillSwitch(_cfg())
-    result = ks.check(
-        realized_pnl=Decimal("10"),
-        inventory_usd=Decimal("100"),
-        latency_ms=200,
-    )
-    assert result.ok is True
-    assert not result.breached
-    assert not ks.tripped
+    assert ks.check(daily_pnl=-10, total_exposure=100, latency_ms=200) is False
+    assert ks.is_active is False
 
 
-def test_daily_loss_limit_breach():
+def test_daily_loss_breach_trips_check():
     ks = KillSwitch(_cfg())
-    result = ks.check(
-        realized_pnl=Decimal("-50"),
-        inventory_usd=Decimal("0"),
-        latency_ms=100,
-    )
-    assert not result.ok
-    assert "daily_loss" in result.breached
+    assert ks.check(daily_pnl=-200, total_exposure=0, latency_ms=100) is True
+    assert ks.check(daily_pnl=-500, total_exposure=0, latency_ms=100) is True
 
 
-def test_drawdown_breach_after_peak():
-    ks = KillSwitch(_cfg(max_drawdown=Decimal("-20")))
-    ks.update_peak(Decimal("50"))
-    result = ks.check(
-        realized_pnl=Decimal("25"),  # drawdown = -25, below -20 limit
-        inventory_usd=Decimal("0"),
-        latency_ms=100,
-    )
-    assert not result.ok
-    assert "drawdown" in result.breached
-
-
-def test_inventory_breach_positive_side():
+def test_exposure_breach():
     ks = KillSwitch(_cfg())
-    result = ks.check(
-        realized_pnl=Decimal("0"),
-        inventory_usd=Decimal("500"),
-        latency_ms=100,
-    )
-    assert "inventory" in result.breached
-
-
-def test_inventory_breach_negative_side():
-    ks = KillSwitch(_cfg())
-    result = ks.check(
-        realized_pnl=Decimal("0"),
-        inventory_usd=Decimal("-600"),
-        latency_ms=100,
-    )
-    assert "inventory" in result.breached
+    assert ks.check(daily_pnl=0, total_exposure=500, latency_ms=100) is True
+    assert ks.check(daily_pnl=0, total_exposure=1000, latency_ms=100) is True
 
 
 def test_latency_breach():
     ks = KillSwitch(_cfg())
-    result = ks.check(
-        realized_pnl=Decimal("0"),
-        inventory_usd=Decimal("0"),
-        latency_ms=5000,
-    )
-    assert "latency" in result.breached
+    assert ks.check(daily_pnl=0, total_exposure=0, latency_ms=2000) is True
 
 
-def test_multiple_breaches_reported():
+def test_latency_within_limits():
     ks = KillSwitch(_cfg())
-    result = ks.check(
-        realized_pnl=Decimal("-100"),
-        inventory_usd=Decimal("-700"),
-        latency_ms=5000,
-    )
-    assert set(result.breached) >= {"daily_loss", "inventory", "latency"}
+    assert ks.check(daily_pnl=0, total_exposure=0, latency_ms=1999) is False
 
 
 @pytest.mark.asyncio
-async def test_evaluate_trips_switch():
+async def test_trigger_sets_active_and_persists_reason():
     ks = KillSwitch(_cfg())
-    assert not ks.tripped
-    await ks.evaluate(
-        realized_pnl=Decimal("-60"),
-        inventory_usd=Decimal("0"),
-        latency_ms=100,
-    )
-    assert ks.tripped
-    assert "daily_loss" in ks.reasons
+    await ks.trigger("manual", {"note": "test"})
+    assert ks.is_active is True
+    assert ks.reason == "manual"
 
 
 @pytest.mark.asyncio
-async def test_tripped_switch_stays_tripped_in_cooldown():
+async def test_evaluate_trips_when_breached():
     ks = KillSwitch(_cfg())
-    await ks.evaluate(
-        realized_pnl=Decimal("-60"),
-        inventory_usd=Decimal("0"),
-        latency_ms=100,
-    )
-    result = await ks.evaluate(
-        realized_pnl=Decimal("0"),  # healthy
-        inventory_usd=Decimal("0"),
-        latency_ms=100,
-    )
-    assert not result.ok
-    assert ks.tripped
+    result = await ks.evaluate(daily_pnl=-500, total_exposure=0, latency_ms=100)
+    assert result is True
+    assert ks.is_active is True
 
 
-def test_manual_reset():
+def test_reset_restores_inactive_state():
     ks = KillSwitch(_cfg())
-    ks._tripped = True
-    ks._reasons = ["daily_loss"]
+    ks.is_active = True
+    ks.reason = "something"
     ks.reset()
-    assert not ks.tripped
-    assert ks.reasons == []
+    assert ks.is_active is False
+    assert ks.reason == ""
+
+
+def test_check_never_raises():
+    """Even with nonsense input, check() must not raise — it swallows errors."""
+    ks = KillSwitch(_cfg())
+    # Passing something broken; the internal try/except must eat it.
+    assert ks.check(daily_pnl=float("nan"), total_exposure=1, latency_ms=1) in (False, True)

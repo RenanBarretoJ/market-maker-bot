@@ -1,18 +1,14 @@
 """Bot entrypoint.
 
-Wires every Phase-1 component together and runs them under a single
-event loop via `asyncio.gather`:
+Wires every Phase-1 component together, opens the SQLite store, starts
+the market-data stream and spins up one `QuoteManager.run(market_id)`
+task per configured market under `asyncio.gather`. Prints a startup
+banner, runs a health-check every 30s, and drains gracefully on CTRL+C.
 
-    - `PolymarketWS`          — streams order-book updates.
-    - `VolatilityEstimator`   — learns sigma per token.
-    - `StoikovPricer`         — derives bid/ask quotes from mid/sigma/inv.
-    - `InventoryManager`      — shapes size around the target inventory.
-    - `KillSwitch`            — blocks trading when limits are breached.
-    - `QuoteManager`          — glues them into the quoting loop.
-    - `SQLiteDB`              — persists every intent/event for the dashboard.
-
-Default mode is `dry_run`: nothing is submitted to Polymarket. Flip
-`mode: live` in `config.yaml` only once Phase 2 wiring is in place.
+Phase 2 adds `OrderRouter`, `PositionTracker`, `EventGuard`, `Telegram`
+to the constructor arguments. Phase 3 adds `SyncManager` +
+`WSBroadcaster`. They are passed in here as they come online; all are
+optional so the bot keeps running even if a component is disabled.
 """
 from __future__ import annotations
 
@@ -20,77 +16,177 @@ import asyncio
 import signal
 import sys
 from contextlib import suppress
+from pathlib import Path
 
-from bot.config import get_config
-from bot.data.polymarket_ws import PolymarketWS
-from bot.execution.quote_manager import QuoteManager
-from bot.pricing.inventory import InventoryManager
-from bot.pricing.stoikov import StoikovPricer
-from bot.pricing.volatility import VolatilityEstimator
-from bot.risk.kill_switch import KillSwitch
-from bot.utils.logger import get_logger
-from database.sqlite_db import SQLiteDB
+# Make `python bot/main.py` runnable from any cwd.
+_THIS = Path(__file__).resolve()
+sys.path.insert(0, str(_THIS.parent.parent))
+
+# Windows cp1252 can't encode box-drawing characters — force UTF-8 here
+# so the startup banner and log lines render correctly.
+with suppress(Exception):
+    sys.stdout.reconfigure(encoding="utf-8")
+with suppress(Exception):
+    sys.stderr.reconfigure(encoding="utf-8")
+
+from bot.config import CONFIG, PROJECT_ROOT, mode          # noqa: E402
+from bot.data.market_registry import MarketRegistry         # noqa: E402
+from bot.data.polymarket_ws import PolymarketWSClient       # noqa: E402
+from bot.execution.quote_manager import QuoteManager        # noqa: E402
+from bot.pricing.inventory import InventoryManager          # noqa: E402
+from bot.pricing.stoikov import StoikovModel                # noqa: E402
+from bot.pricing.volatility import VolatilityCalculator     # noqa: E402
+from bot.risk.kill_switch import KillSwitch                 # noqa: E402
+from bot.utils.logger import get_logger                     # noqa: E402
+from database.sqlite_db import AsyncSQLiteDB                # noqa: E402
 
 
 log = get_logger(__name__)
 
 
-async def run() -> None:
-    cfg = get_config()
-    log.info("starting market-maker-bot | mode=%s | markets=%d",
-             cfg.mode, len(cfg.polymarket.markets))
+class Bot:
+    """Composition root. Holds every runtime component + the event loop state."""
 
-    db = SQLiteDB()
-    await db.connect()
+    def __init__(self) -> None:
+        self.db = AsyncSQLiteDB()
+        self.registry = MarketRegistry()
+        self.pricer = StoikovModel(
+            gamma=float(CONFIG["pricing"]["gamma"]),
+            kappa=float(CONFIG["pricing"]["kappa"]),
+        )
+        self.inventory = InventoryManager()
+        self.volatility = VolatilityCalculator()
+        self.kill_switch = KillSwitch(db=self.db)
+        self.ws = PolymarketWSClient()
 
-    ws = PolymarketWS()
-    pricer = StoikovPricer()
-    inv = InventoryManager()
-    vol = VolatilityEstimator()
-    kill = KillSwitch(db=db)
-    qm = QuoteManager(
-        ws=ws,
-        pricer=pricer,
-        inventory_mgr=inv,
-        volatility=vol,
-        kill_switch=kill,
-        db=db,
-    )
+        self.order_router = None
+        self.position_tracker = None
+        self.event_guard = None
+        self.telegram = None
+        self.sync_manager = None
+        self.broadcaster = None
 
-    stop_event = asyncio.Event()
+        self.quote_manager: QuoteManager | None = None
+        self._stop = asyncio.Event()
+        self._tasks: list[asyncio.Task[None]] = []
 
-    def _request_stop(signame: str) -> None:
-        log.warning("received %s; stopping...", signame)
-        stop_event.set()
+    def _print_banner(self) -> None:
+        markets = [m["id"] for m in self.registry.get_all_markets()]
+        print(
+            "\n"
+            "═══════════════════════════════════════\n"
+            " MARKET MAKER BOT — iniciando\n"
+            f" Modo: {mode().upper()} (sem ordens reais)\n"
+            f" Mercados: {', '.join(markets) or '(nenhum)'}\n"
+            f" Capital configurado: ${CONFIG['risk']['max_total_exposure']:.0f}\n"
+            "═══════════════════════════════════════\n"
+        )
 
-    loop = asyncio.get_running_loop()
-    for sig in _graceful_signals():
-        with suppress(NotImplementedError):  # Windows lacks add_signal_handler
-            loop.add_signal_handler(sig, _request_stop, sig.name)
+    async def start(self) -> None:
+        self._print_banner()
+        await self.db.init_db()
 
-    await ws.start()
-    await qm.start()
+        self.quote_manager = QuoteManager(
+            db=self.db,
+            registry=self.registry,
+            pricer=self.pricer,
+            inventory=self.inventory,
+            volatility=self.volatility,
+            kill_switch=self.kill_switch,
+            order_router=self.order_router,
+            position_tracker=self.position_tracker,
+            event_guard=self.event_guard,
+            telegram=self.telegram,
+            broadcaster=self.broadcaster,
+        )
 
-    try:
-        await stop_event.wait()
-    finally:
+        polymarket_markets = [
+            m["id"] for m in self.registry.get_all_markets()
+            if m["platform"] == "polymarket"
+        ]
+        await self.ws.subscribe(polymarket_markets, self.quote_manager.on_book_update)
+
+        for market in self.registry.get_all_markets():
+            if market["platform"] != "polymarket":
+                continue  # Kalshi joins in Phase 4
+            self._tasks.append(asyncio.create_task(
+                self.quote_manager.run(market["id"]),
+                name=f"quote-{market['id']}",
+            ))
+
+        self._tasks.append(asyncio.create_task(self._health_loop(), name="health"))
+
+        log.info("bot ready — %d quote loops active", len(polymarket_markets))
+
+    async def _health_loop(self) -> None:
+        while not self._stop.is_set():
+            try:
+                today = await self.db.get_daily_pnl()
+                fills = sum(self.quote_manager.all_fill_rates().values()) \
+                    if self.quote_manager else 0
+                ks = "ON" if self.kill_switch.is_active else "OFF"
+                log.info(
+                    "STATUS 30s | PnL dia: $%.2f | trades: %d | kill_switch: %s | "
+                    "ws_latency: %.0fms",
+                    float(today.get("realized_pnl") or 0.0),
+                    int(today.get("num_trades") or 0),
+                    ks,
+                    self.ws.last_latency_ms,
+                )
+                _ = fills  # (kept for future aggregation)
+            except Exception as exc:
+                log.exception("health loop error: %s", exc)
+            try:
+                await asyncio.wait_for(self._stop.wait(), timeout=30)
+                return
+            except asyncio.TimeoutError:
+                continue
+
+    async def wait(self) -> None:
+        await self._stop.wait()
+
+    async def stop(self) -> None:
         log.info("shutting down")
-        await qm.stop()
-        await ws.stop()
-        await db.close()
+        self._stop.set()
+        if self.quote_manager is not None:
+            await self.quote_manager.stop()
+        await self.ws.stop()
+        for t in self._tasks:
+            t.cancel()
+        for t in self._tasks:
+            with suppress(asyncio.CancelledError, Exception):
+                await t
+        if self.sync_manager is not None:
+            with suppress(Exception):
+                await self.sync_manager.force_sync()
+        await self.db.close()
         log.info("shutdown complete")
 
 
-def _graceful_signals() -> list[signal.Signals]:
-    sigs: list[signal.Signals] = [signal.SIGINT, signal.SIGTERM]
-    return sigs
+async def _main() -> None:
+    bot = Bot()
+    stop_requested = asyncio.Event()
+
+    def _request_stop(signame: str) -> None:
+        log.warning("received %s; stopping...", signame)
+        stop_requested.set()
+
+    loop = asyncio.get_running_loop()
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        with suppress(NotImplementedError):  # Windows
+            loop.add_signal_handler(sig, _request_stop, sig.name)
+
+    await bot.start()
+    try:
+        await stop_requested.wait()
+    finally:
+        await bot.stop()
 
 
 def main() -> None:
     try:
-        asyncio.run(run())
+        asyncio.run(_main())
     except KeyboardInterrupt:
-        log.info("interrupted by user")
         sys.exit(0)
 
 

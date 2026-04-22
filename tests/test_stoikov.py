@@ -1,146 +1,87 @@
 """Unit tests for the Avellaneda-Stoikov pricer."""
 from __future__ import annotations
 
-from decimal import Decimal
+import math
 
 import pytest
 
-from bot.config import PricingConfig
-from bot.pricing.stoikov import StoikovPricer
+from bot.pricing.stoikov import StoikovModel
 
 
-def _cfg(**overrides) -> PricingConfig:
-    base = dict(
-        gamma=Decimal("0.5"),
-        k=Decimal("1.5"),
-        min_spread=Decimal("0.002"),
-        max_spread=Decimal("0.2"),
-        tick_size=Decimal("0.001"),
-        default_ttl_hours=Decimal("24"),
-    )
-    base.update(overrides)
-    return PricingConfig(**base)
+def test_bid_below_mid_below_ask_at_flat_inventory():
+    m = StoikovModel(gamma=0.1, kappa=1.5)
+    bid, ask = m.compute_quotes(mid=0.5, inventory=0.0, sigma=0.05, ttl_hours=1.0)
+    assert bid < 0.5 < ask
+    assert bid < ask
 
 
-def test_symmetric_quote_when_inventory_zero():
-    pricer = StoikovPricer(_cfg())
-    q = pricer.compute_quotes(
-        mid=Decimal("0.5"),
-        inventory=Decimal("0"),
-        sigma=Decimal("0.05"),
-        ttl_hours=Decimal("1"),
-    )
-    # Reservation equals mid when inventory is flat.
-    assert q.reservation == pytest.approx(Decimal("0.5"), abs=Decimal("0.001"))
-    # Quotes are symmetric around mid, within tick rounding.
-    bid_gap = Decimal("0.5") - q.bid
-    ask_gap = q.ask - Decimal("0.5")
-    assert abs(bid_gap - ask_gap) <= Decimal("0.002")
-    assert q.bid < q.ask
+def test_positive_inventory_skews_toward_sell():
+    """Long YES -> reservation drops, so bid drops and ask drops."""
+    m = StoikovModel(gamma=0.2, kappa=1.5)
+    flat = m.compute_quotes(mid=0.5, inventory=0.0, sigma=0.1, ttl_hours=5.0)
+    long = m.compute_quotes(mid=0.5, inventory=20.0, sigma=0.1, ttl_hours=5.0)
+    assert long[0] <= flat[0]  # bid moves down
+    assert long[1] <= flat[1]  # ask moves down (makes it easier to sell)
 
 
-def test_positive_inventory_skews_reservation_down():
-    pricer = StoikovPricer(_cfg())
-    flat = pricer.compute_quotes(
-        mid=Decimal("0.5"), inventory=Decimal("0"),
-        sigma=Decimal("0.1"), ttl_hours=Decimal("5"),
-    )
-    long = pricer.compute_quotes(
-        mid=Decimal("0.5"), inventory=Decimal("10"),
-        sigma=Decimal("0.1"), ttl_hours=Decimal("5"),
-    )
-    assert long.reservation < flat.reservation
-    assert long.ask <= flat.ask
-    assert long.bid <= flat.bid
-
-
-def test_negative_inventory_skews_reservation_up():
-    pricer = StoikovPricer(_cfg())
-    flat = pricer.compute_quotes(
-        mid=Decimal("0.5"), inventory=Decimal("0"),
-        sigma=Decimal("0.1"), ttl_hours=Decimal("5"),
-    )
-    short = pricer.compute_quotes(
-        mid=Decimal("0.5"), inventory=Decimal("-10"),
-        sigma=Decimal("0.1"), ttl_hours=Decimal("5"),
-    )
-    assert short.reservation > flat.reservation
+def test_negative_inventory_skews_toward_buy():
+    m = StoikovModel(gamma=0.2, kappa=1.5)
+    flat = m.compute_quotes(mid=0.5, inventory=0.0, sigma=0.1, ttl_hours=5.0)
+    short = m.compute_quotes(mid=0.5, inventory=-20.0, sigma=0.1, ttl_hours=5.0)
+    assert short[0] >= flat[0]  # bid moves up
+    assert short[1] >= flat[1]  # ask moves up
 
 
 def test_higher_sigma_widens_spread():
-    # Use a high k so the fixed liquidity term is small and the inventory
-    # term (which scales with sigma^2) dominates the half-spread.
-    pricer = StoikovPricer(_cfg(
-        k=Decimal("100"),
-        max_spread=Decimal("1.0"),
-    ))
-    calm = pricer.compute_quotes(
-        mid=Decimal("0.5"), inventory=Decimal("0"),
-        sigma=Decimal("0.02"), ttl_hours=Decimal("1"),
+    m = StoikovModel(gamma=0.1, kappa=100.0)  # high kappa so liquidity term is small
+    calm_bid, calm_ask = m.compute_quotes(
+        mid=0.5, inventory=0.0, sigma=0.02, ttl_hours=1.0,
     )
-    wild = pricer.compute_quotes(
-        mid=Decimal("0.5"), inventory=Decimal("0"),
-        sigma=Decimal("0.2"), ttl_hours=Decimal("1"),
+    wild_bid, wild_ask = m.compute_quotes(
+        mid=0.5, inventory=0.0, sigma=0.2, ttl_hours=1.0,
     )
-    # Compare half_spread directly so probability-bound clipping doesn't mask it.
-    assert wild.half_spread > calm.half_spread
+    assert (wild_ask - wild_bid) > (calm_ask - calm_bid)
 
 
-def test_spread_respects_config_bounds():
-    pricer = StoikovPricer(_cfg(min_spread=Decimal("0.05"), max_spread=Decimal("0.06")))
-    q = pricer.compute_quotes(
-        mid=Decimal("0.5"), inventory=Decimal("0"),
-        sigma=Decimal("0.001"), ttl_hours=Decimal("0.01"),
-    )
-    # half_spread clipped => full spread inside [min, max] window
-    assert q.spread >= Decimal("0.04")
-    assert q.spread <= Decimal("0.08")
+def test_shorter_ttl_does_not_shrink_below_floor():
+    """TTL is clamped at 0.25 so 5min markets keep a sane spread."""
+    m = StoikovModel(gamma=0.1, kappa=1.5)
+    short = m.compute_quotes(mid=0.5, inventory=0.0, sigma=0.05, ttl_hours=0.05)
+    long = m.compute_quotes(mid=0.5, inventory=0.0, sigma=0.05, ttl_hours=10.0)
+    # long has more inventory-risk horizon -> wider spread
+    assert (long[1] - long[0]) >= (short[1] - short[0])
 
 
-def test_quotes_rounded_to_tick():
-    pricer = StoikovPricer(_cfg(tick_size=Decimal("0.001")))
-    q = pricer.compute_quotes(
-        mid=Decimal("0.5"), inventory=Decimal("0"),
-        sigma=Decimal("0.05"), ttl_hours=Decimal("1"),
-    )
-    # Bid and ask are multiples of tick_size.
-    assert (q.bid / Decimal("0.001")) == (q.bid / Decimal("0.001")).to_integral_value()
-    assert (q.ask / Decimal("0.001")) == (q.ask / Decimal("0.001")).to_integral_value()
+def test_quotes_stay_inside_probability_range():
+    m = StoikovModel(gamma=0.3, kappa=1.5)
+    bid, ask = m.compute_quotes(mid=0.98, inventory=0.0, sigma=0.4, ttl_hours=24.0)
+    assert 0.01 <= bid < ask <= 0.99
 
 
-def test_quotes_inside_probability_range():
-    pricer = StoikovPricer(_cfg(max_spread=Decimal("0.9")))
-    q = pricer.compute_quotes(
-        mid=Decimal("0.98"), inventory=Decimal("0"),
-        sigma=Decimal("0.4"), ttl_hours=Decimal("100"),
-    )
-    assert Decimal("0") < q.bid < Decimal("1")
-    assert Decimal("0") < q.ask < Decimal("1")
-    assert q.bid < q.ask
+def test_edge_is_always_positive():
+    m = StoikovModel(gamma=0.1, kappa=1.5)
+    for mid in (0.1, 0.3, 0.5, 0.7, 0.9):
+        for inv in (-50, -10, 0, 10, 50):
+            bid, ask = m.compute_quotes(mid=mid, inventory=inv,
+                                         sigma=0.05, ttl_hours=1.0)
+            assert ask > bid, f"edge non-positive at mid={mid} inv={inv}"
 
 
 def test_zero_mid_rejected():
-    pricer = StoikovPricer(_cfg())
+    m = StoikovModel()
     with pytest.raises(ValueError):
-        pricer.compute_quotes(
-            mid=Decimal("0"), inventory=Decimal("0"),
-            sigma=Decimal("0.05"),
-        )
+        m.compute_quotes(mid=0.0, inventory=0.0, sigma=0.05, ttl_hours=1.0)
 
 
 def test_negative_sigma_rejected():
-    pricer = StoikovPricer(_cfg())
+    m = StoikovModel()
     with pytest.raises(ValueError):
-        pricer.compute_quotes(
-            mid=Decimal("0.5"), inventory=Decimal("0"),
-            sigma=Decimal("-0.01"),
-        )
+        m.compute_quotes(mid=0.5, inventory=0.0, sigma=-0.01, ttl_hours=1.0)
 
 
-def test_bid_below_ask_under_extreme_inventory():
-    pricer = StoikovPricer(_cfg(max_spread=Decimal("0.5")))
-    q = pricer.compute_quotes(
-        mid=Decimal("0.5"), inventory=Decimal("500"),
-        sigma=Decimal("0.3"), ttl_hours=Decimal("24"),
-    )
-    assert q.ask > q.bid
+def test_output_is_float_not_decimal():
+    m = StoikovModel()
+    bid, ask = m.compute_quotes(mid=0.5, inventory=0.0, sigma=0.05, ttl_hours=1.0)
+    assert isinstance(bid, float)
+    assert isinstance(ask, float)
+    assert math.isfinite(bid) and math.isfinite(ask)

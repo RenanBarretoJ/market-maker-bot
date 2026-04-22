@@ -1,219 +1,272 @@
-"""Quote manager: the bot's hot loop.
+"""Quote manager — the bot's hot loop.
 
-Every `quote_refresh_seconds` it:
+Per market, runs:
+    while True:
+        read book -> update volatility -> compute stoikov quotes
+        -> check kill switch -> check edge -> place orders (or simulate)
 
-    1. Pulls the latest book snapshot for each configured token.
-    2. Feeds the mid into the volatility estimator and the Stoikov pricer.
-    3. Biases quotes by current inventory (skew + safe sizing).
-    4. Asks the kill switch whether it is allowed to trade.
-    5. In `dry_run` mode: logs and persists an "intended" quote to SQLite.
-       In `live` mode: (Phase 2) submits/cancels orders against Polymarket.
-
-Never call this module directly — it is composed by `main.py` along with
-the WebSocket client, volatility estimator, and risk module.
+In `dry_run` mode, no orders are sent. Each side has a 50% chance per
+tick of being "filled" in the simulator so the PnL/inventory plumbing
+gets exercised. Orders are placed through `OrderRouter` in live mode
+(wired in Phase 2).
 """
 from __future__ import annotations
 
 import asyncio
+import random
 import time
-from dataclasses import dataclass, field
-from decimal import Decimal
-from typing import Iterable
+from datetime import datetime, timezone
+from typing import Any
 
-from bot.config import Config, get_config
-from bot.data.polymarket_ws import BookSnapshot, PolymarketWS
-from bot.pricing.inventory import InventoryManager, InventorySizing
-from bot.pricing.stoikov import Quote, StoikovPricer
-from bot.pricing.volatility import VolatilityEstimator
+from bot.config import CONFIG, is_dry_run
+from bot.data.market_registry import MarketRegistry
+from bot.pricing.inventory import InventoryManager
+from bot.pricing.stoikov import StoikovModel
+from bot.pricing.volatility import VolatilityCalculator
 from bot.risk.kill_switch import KillSwitch
 from bot.utils.logger import get_logger
-from database.sqlite_db import MarketStateRecord, SQLiteDB
+from database.sqlite_db import AsyncSQLiteDB
 
 
 log = get_logger(__name__)
 
 
-@dataclass
-class Position:
-    """In-memory inventory state per token. Synced from fills (Phase 2)."""
-    token_id: str
-    size: Decimal = Decimal("0")
-    avg_price: Decimal = Decimal("0")
-    realized_pnl: Decimal = Decimal("0")
-
-    @property
-    def unrealized_pnl(self) -> Decimal:
-        return Decimal("0")  # placeholder; Phase 2 will plug the live mark
-
-
-@dataclass
-class QuoteIntent:
-    """The quote QuoteManager *wants* to place for a token this tick."""
-    token_id: str
-    mid: Decimal
-    sigma: Decimal
-    bid: Decimal
-    ask: Decimal
-    bid_size: Decimal
-    ask_size: Decimal
-    inventory: Decimal
-    blocked: bool = False
-    block_reason: str = ""
-    created_ts: float = field(default_factory=time.time)
-
-    @property
-    def spread(self) -> Decimal:
-        return self.ask - self.bid
-
-
 class QuoteManager:
-    """Orchestrates the pricing -> risk -> execution pipeline."""
+    """Drives per-market quoting; wires price/risk/execution in one place."""
 
     def __init__(
         self,
         *,
-        ws: PolymarketWS,
-        pricer: StoikovPricer,
-        inventory_mgr: InventoryManager,
-        volatility: VolatilityEstimator,
+        db: AsyncSQLiteDB,
+        registry: MarketRegistry,
+        pricer: StoikovModel,
+        inventory: InventoryManager,
+        volatility: VolatilityCalculator,
         kill_switch: KillSwitch,
-        db: SQLiteDB,
-        config: Config | None = None,
+        order_router: Any = None,
+        position_tracker: Any = None,
+        event_guard: Any = None,
+        telegram: Any = None,
+        broadcaster: Any = None,
     ) -> None:
-        self._ws = ws
+        self._db = db
+        self._registry = registry
         self._pricer = pricer
-        self._inv = inventory_mgr
+        self._inv = inventory
         self._vol = volatility
         self._kill = kill_switch
-        self._db = db
-        self._cfg = config or get_config()
-        self._positions: dict[str, Position] = {}
-        self._last_intents: dict[str, QuoteIntent] = {}
+        self._router = order_router
+        self._positions = position_tracker
+        self._guard = event_guard
+        self._telegram = telegram
+        self._broadcaster = broadcaster
+        self._cfg = CONFIG
+
+        self._books: dict[str, dict[str, Any]] = {}
+        self._quotes_placed: dict[str, int] = {}
+        self._quotes_filled: dict[str, int] = {}
         self._stop = asyncio.Event()
-        self._task: asyncio.Task[None] | None = None
 
-    def position(self, token_id: str) -> Position:
-        pos = self._positions.get(token_id)
-        if pos is None:
-            pos = Position(token_id=token_id)
-            self._positions[token_id] = pos
-        return pos
-
-    def intents(self) -> dict[str, QuoteIntent]:
-        return dict(self._last_intents)
-
-    async def start(self) -> None:
-        if self._task is not None:
+    def on_book_update(self, update: dict[str, Any]) -> None:
+        """Callback for the WebSocket feed. Cheap: just caches the snapshot."""
+        market_id = update.get("market_id")
+        if not market_id:
             return
-        self._stop.clear()
-        self._task = asyncio.create_task(self._run(), name="quote-manager")
+        self._books[market_id] = {**update, "received_at": time.time()}
+        mid = update.get("mid")
+        if isinstance(mid, (int, float)):
+            self._vol.update(market_id, float(mid))
 
     async def stop(self) -> None:
         self._stop.set()
-        if self._task is not None:
-            self._task.cancel()
-            try:
-                await self._task
-            except (asyncio.CancelledError, Exception):
-                pass
-            self._task = None
 
-    async def _run(self) -> None:
-        refresh = self._cfg.bot.quote_refresh_seconds
-        log.info("quote manager started: mode=%s refresh=%.2fs", self._cfg.mode, refresh)
+    async def run(self, market_id: str) -> None:
+        """Main quoting loop for a single market."""
+        market = self._registry.get_market(market_id)
+        if market is None:
+            log.warning("quote_manager: unknown market_id=%s", market_id)
+            return
+
+        platform = market["platform"]
+        tick = float(market.get("tick_interval_override") or self._cfg["bot"]["tick_interval"])
+        min_edge = float(market.get("min_edge_override") or self._cfg["pricing"]["min_edge"])
+        base_size = float(self._cfg["pricing"]["default_order_size"])
+
+        log.info("quote_manager start: %s (%s) tick=%.2fs min_edge=%.3f",
+                 market_id, platform, tick, min_edge)
+
         while not self._stop.is_set():
             try:
-                await self._tick(self._ws.books().values())
+                await self._tick(market_id, platform, market, min_edge, base_size)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
-                log.exception("tick failed: %s", exc)
+                log.exception("tick error on %s: %s", market_id, exc)
             try:
-                await asyncio.wait_for(self._stop.wait(), timeout=refresh)
+                await asyncio.wait_for(self._stop.wait(), timeout=tick)
                 return
             except asyncio.TimeoutError:
                 continue
 
-    async def _tick(self, books: Iterable[BookSnapshot]) -> None:
-        for book in books:
-            await self._process_book(book)
-
-    async def _process_book(self, book: BookSnapshot) -> None:
-        mid = book.mid
-        if mid is None:
+    async def _tick(
+        self,
+        market_id: str,
+        platform: str,
+        market: dict[str, Any],
+        min_edge: float,
+        base_size: float,
+    ) -> None:
+        book = self._books.get(market_id)
+        if book is None:
             return
 
-        sigma = self._vol.update(book.token_id, mid)
+        mid = float(book["mid"])
+        inventory_qty = self._inv.get_inventory(market_id)
+        ttl = self._registry.time_to_expiry_hours(market_id)
+        sigma = self._vol.get_sigma(market_id)
 
-        pos = self.position(book.token_id)
-        quote: Quote = self._pricer.compute_quotes(
-            mid=mid,
-            inventory=pos.size,
-            sigma=sigma,
-        )
-        sizing: InventorySizing = self._inv.sizing(pos.size)
-
-        intent = QuoteIntent(
-            token_id=book.token_id,
-            mid=mid,
-            sigma=sigma,
-            bid=quote.bid,
-            ask=quote.ask,
-            bid_size=sizing.bid_size,
-            ask_size=sizing.ask_size,
-            inventory=pos.size,
+        bid, ask = self._pricer.compute_quotes(
+            mid=mid, inventory=inventory_qty, sigma=sigma, ttl_hours=ttl,
         )
 
-        latency_ms = book.age_seconds * 1000
-        risk = await self._kill.evaluate(
-            realized_pnl=pos.realized_pnl,
-            inventory_usd=pos.size * mid,
-            latency_ms=latency_ms,
-        )
-        if not risk.ok:
-            intent.blocked = True
-            intent.block_reason = ",".join(risk.breached)
+        # Event guard widens the spread near expiry / during news / on blackouts.
+        multiplier = 1.0
+        if self._guard is not None:
+            try:
+                multiplier = float(self._guard.get_spread_multiplier(market_id) or 1.0)
+                if self._guard.is_paused(market_id):
+                    return
+            except Exception as exc:  # pragma: no cover - defensive
+                log.exception("event guard on %s failed: %s", market_id, exc)
 
-        self._last_intents[book.token_id] = intent
-        await self._persist(intent, quote)
-        self._emit(intent, quote)
+        if multiplier > 1.0:
+            mid_q = (bid + ask) / 2.0
+            half = (ask - bid) / 2.0 * multiplier
+            bid = max(0.01, mid_q - half)
+            ask = min(0.99, mid_q + half)
 
-        if intent.blocked:
-            return  # Phase 2: cancel any live orders here
-        if self._cfg.is_dry_run:
-            return  # Phase 2: submit orders here otherwise
+        edge = ask - bid
 
-    async def _persist(self, intent: QuoteIntent, quote: Quote) -> None:
-        await self._db.insert_market_state(MarketStateRecord(
-            market_id=intent.token_id,
-            token_id=intent.token_id,
-            mid=intent.mid,
-            best_bid=None,
-            best_ask=None,
-            sigma=intent.sigma,
-            inventory=intent.inventory,
-            bid_quote=intent.bid,
-            ask_quote=intent.ask,
-            spread=quote.spread,
+        # Kill switch check
+        latency_ms = book.get("received_at") and max(
+            0.0, (time.time() - book["received_at"]) * 1000
+        ) or 0.0
+        daily_pnl = 0.0
+        total_exposure = 0.0
+        if self._positions is not None:
+            try:
+                daily_pnl = float(self._positions.get_daily_pnl())
+                total_exposure = float(self._positions.get_total_exposure())
+            except Exception as exc:  # pragma: no cover - defensive
+                log.exception("position tracker query failed: %s", exc)
+
+        tripped = await self._kill.evaluate(daily_pnl, total_exposure, latency_ms)
+        if tripped:
+            return
+
+        if edge < min_edge:
+            log.debug("%s edge below min_edge (%.4f < %.4f) — skipping quote",
+                      market_id, edge, min_edge)
+            return
+
+        size = self._inv.safe_order_size(market_id, base_size)
+        if size <= 0:
+            return
+
+        tag = "DRY" if is_dry_run() else "LIVE"
+        log.info("%-8s | bid=%.4f | ask=%.4f | edge=%.4f | inv=%.2f | %s",
+                 market_id[:8], bid, ask, edge, inventory_qty, tag)
+
+        asyncio.create_task(self._db.update_market_state(
+            market_id, platform, bid, ask, mid, inventory_qty,
+            self._positions.get_unrealized_pnl(market_id, mid) if self._positions else 0.0,
         ))
 
-    def _emit(self, intent: QuoteIntent, quote: Quote) -> None:
-        tag = "BLOCKED" if intent.blocked else ("DRY" if self._cfg.is_dry_run else "LIVE")
-        log.info(
-            "[%s] %s mid=%s sigma=%s res=%s bid=%s/%s ask=%s/%s inv=%s%s",
-            tag,
-            intent.token_id[:10],
-            _fmt(intent.mid),
-            _fmt(intent.sigma),
-            _fmt(quote.reservation),
-            _fmt(intent.bid),
-            _fmt(intent.bid_size),
-            _fmt(intent.ask),
-            _fmt(intent.ask_size),
-            _fmt(intent.inventory),
-            f" reason={intent.block_reason}" if intent.blocked else "",
+        if is_dry_run() or self._router is None:
+            await self._simulate_fills(market_id, platform, bid, ask, size)
+            return
+
+        # Live mode — order_router + position_tracker arrive in Phase 2.
+        await self._router.place_two_sided(
+            market_id=market_id, platform=platform,
+            bid_price=bid, ask_price=ask, size=size,
         )
 
+    async def _simulate_fills(
+        self,
+        market_id: str,
+        platform: str,
+        bid: float,
+        ask: float,
+        size: float,
+    ) -> None:
+        """In dry_run, flip a coin on each side to mimic natural fill cadence."""
+        self._quotes_placed[market_id] = self._quotes_placed.get(market_id, 0) + 2
+        for side, price in (("BID", bid), ("ASK", ask)):
+            if random.random() >= 0.5:
+                continue  # no fill this tick
+            await self._record_fill(
+                market_id=market_id, platform=platform,
+                side=side, price=price, size=size, fee=0.0,
+            )
 
-def _fmt(value: Decimal) -> str:
-    return f"{value:.4f}" if isinstance(value, Decimal) else str(value)
+    async def _record_fill(
+        self,
+        *,
+        market_id: str,
+        platform: str,
+        side: str,
+        price: float,
+        size: float,
+        fee: float,
+    ) -> None:
+        if self._positions is not None:
+            try:
+                pnl = float(self._positions.update_fill(market_id, side, price, size, fee))
+            except Exception as exc:
+                log.exception("position tracker update failed: %s", exc)
+                pnl = 0.0
+        else:
+            self._inv.update(market_id, side, size)
+            pnl = 0.0
+
+        trade_id = await self._db.insert_trade(
+            market_id=market_id, platform=platform, side=side,
+            price=price, size=size, fee=fee, pnl=pnl if pnl != 0 else None,
+        )
+        self._quotes_filled[market_id] = self._quotes_filled.get(market_id, 0) + 1
+        log.info("FILL simulado: %s %s $%.2f @ %.4f (pnl=%+.4f)",
+                 market_id, side, size, price, pnl)
+
+        if self._broadcaster is not None:
+            try:
+                await self._broadcaster.broadcast("fill", {
+                    "trade_id": trade_id,
+                    "market_id": market_id,
+                    "side": side,
+                    "price": price,
+                    "size": size,
+                    "pnl": pnl,
+                    "ts": datetime.now(timezone.utc).isoformat(),
+                })
+            except Exception as exc:  # pragma: no cover - defensive
+                log.exception("broadcaster fill publish failed: %s", exc)
+
+        if self._telegram is not None:
+            try:
+                await self._telegram.send(
+                    f"✅ FILL {market_id} {side} ${size:.0f} @ {price:.4f} | PnL: {pnl:+.2f}",
+                    priority="INFO",
+                )
+            except Exception as exc:  # pragma: no cover - defensive
+                log.exception("telegram fill publish failed: %s", exc)
+
+    def fill_rate(self, market_id: str) -> float:
+        placed = self._quotes_placed.get(market_id, 0)
+        filled = self._quotes_filled.get(market_id, 0)
+        if placed == 0:
+            return 0.0
+        return round(filled / placed * 100, 2)
+
+    def all_fill_rates(self) -> dict[str, float]:
+        return {mid: self.fill_rate(mid) for mid in self._quotes_placed}

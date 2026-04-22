@@ -1,88 +1,68 @@
-"""Inventory-aware quote adjustments.
+"""Inventory manager.
 
-Layered on top of `StoikovPricer`: the base model already skews quotes
-toward unwind by shifting the reservation price, but we also need to
-shrink order size as the book fills up so we never cross
-`max_position`. This module exposes two pure helpers:
-
-    - `compute_skew(inventory)` returns a unitless shift used to bias
-      quotes beyond the Stoikov default (useful when `gamma*sigma^2*ttl`
-      is too small to meaningfully move quotes).
-    - `safe_order_size(inventory, side)` returns the largest size we can
-      place on each side without breaching `max_position`.
+Tracks the signed net position per market and exposes two helpers used
+each tick: a normalized skew factor (used to bias quotes further toward
+unwind) and a safe-order-size function that shrinks orders as we
+approach `max_per_market`. The scaling is piecewise so the bot goes
+zero-size at the limit rather than lurching through it on a single fill.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
-from decimal import Decimal
-from typing import Final
-
-from bot.config import InventoryConfig, get_config
-
-
-_ZERO: Final[Decimal] = Decimal("0")
-_ONE: Final[Decimal] = Decimal("1")
-
-
-@dataclass(frozen=True)
-class InventorySizing:
-    """Result of a safe-sizing calculation for both sides of the book."""
-    bid_size: Decimal
-    ask_size: Decimal
-    skew: Decimal  # signed: positive => push asks down / bids down (sell-heavy)
+from bot.config import CONFIG
 
 
 class InventoryManager:
-    """Stateless helpers driven by `InventoryConfig`."""
+    """Per-market position ledger + risk-aware size helpers."""
 
-    def __init__(self, config: InventoryConfig | None = None) -> None:
-        self._cfg = config or get_config().inventory
+    def __init__(self, max_per_market: float | None = None) -> None:
+        if max_per_market is None:
+            max_per_market = float(CONFIG["risk"]["max_per_market"])
+        if max_per_market <= 0:
+            raise ValueError("max_per_market must be positive")
+        self.max_per_market = float(max_per_market)
+        self._inventory: dict[str, float] = {}
 
-    def compute_skew(self, inventory: Decimal) -> Decimal:
-        """Return a skew factor in [-skew_scale, +skew_scale].
-
-        Negative inventory (short) -> positive skew (favour buys).
-        Positive inventory (long)  -> negative skew (favour sells).
-        """
-        max_pos = self._cfg.max_position
-        if max_pos <= _ZERO:
-            return _ZERO
-        ratio = _clip((inventory - self._cfg.target) / max_pos, Decimal("-1"), _ONE)
-        return -ratio * self._cfg.skew_scale
-
-    def safe_order_size(self, inventory: Decimal, side: str) -> Decimal:
-        """Largest size we can send on `side` without breaching max_position."""
-        side = side.upper()
-        if side not in {"BUY", "SELL"}:
-            raise ValueError(f"side must be BUY or SELL, got {side!r}")
-
-        base = self._cfg.base_order_size
-        max_pos = self._cfg.max_position
-
-        if side == "BUY":
-            headroom = max_pos - inventory
+    def update(self, market_id: str, side: str, size: float) -> float:
+        """Apply a fill. BID (bought YES) adds, ASK (sold YES) subtracts."""
+        side = side.lower()
+        current = self._inventory.get(market_id, 0.0)
+        if side in ("bid", "buy"):
+            current += float(size)
+        elif side in ("ask", "sell"):
+            current -= float(size)
         else:
-            headroom = max_pos + inventory  # inventory may be negative
+            raise ValueError(f"side must be bid/ask, got {side!r}")
+        self._inventory[market_id] = current
+        return current
 
-        headroom = max(headroom, _ZERO)
-        size = min(base, headroom)
+    def get_inventory(self, market_id: str) -> float:
+        return self._inventory.get(market_id, 0.0)
 
-        if size < self._cfg.min_order_size:
-            return _ZERO
-        return size
+    def set_inventory(self, market_id: str, value: float) -> None:
+        self._inventory[market_id] = float(value)
 
-    def sizing(self, inventory: Decimal) -> InventorySizing:
-        """Combined helper used by `QuoteManager` each loop iteration."""
-        return InventorySizing(
-            bid_size=self.safe_order_size(inventory, "BUY"),
-            ask_size=self.safe_order_size(inventory, "SELL"),
-            skew=self.compute_skew(inventory),
-        )
+    def get_skew_factor(self, market_id: str) -> float:
+        """Return inventory / max_per_market, clipped to [-1, 1]."""
+        ratio = self._inventory.get(market_id, 0.0) / self.max_per_market
+        return max(-1.0, min(1.0, ratio))
 
+    def safe_order_size(self, market_id: str, base_size: float) -> float:
+        """Scale down `base_size` linearly as we approach `max_per_market`.
 
-def _clip(value: Decimal, lo: Decimal, hi: Decimal) -> Decimal:
-    if value < lo:
-        return lo
-    if value > hi:
-        return hi
-    return value
+        0%   full (1.0x),  50% -> 0.7x,  80% -> 0.3x,  100% -> 0.
+        Applied only to the side that *increases* exposure; callers handle
+        side selection.
+        """
+        abs_ratio = min(1.0, abs(self._inventory.get(market_id, 0.0)) / self.max_per_market)
+        if abs_ratio >= 1.0:
+            scale = 0.0
+        elif abs_ratio >= 0.8:
+            scale = 0.3
+        elif abs_ratio >= 0.5:
+            scale = 0.7
+        else:
+            scale = 1.0
+        return float(base_size) * scale
+
+    def all_inventories(self) -> dict[str, float]:
+        return dict(self._inventory)

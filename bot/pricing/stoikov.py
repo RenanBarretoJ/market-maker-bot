@@ -1,136 +1,69 @@
-"""Avellaneda-Stoikov market-making model.
+"""Avellaneda-Stoikov pricing.
 
-Implements the classic reservation-price + optimal-spread formulas from
-Avellaneda & Stoikov (2008). All arithmetic uses `Decimal` so the output
-can be compared safely against Polymarket's tick size without float drift.
+Given mid price, signed inventory, realised volatility and time-to-expiry,
+returns the optimal (bid, ask) pair using the continuous-time
+Avellaneda-Stoikov model. All arithmetic is float64 for speed — the
+caller can round to tick size if needed.
 
-Formulas (continuous-time approximation):
-    r(s, q, t)  = s - q * gamma * sigma^2 * (T - t)
-    delta       = gamma * sigma^2 * (T - t) / 2 + (1/gamma) * ln(1 + gamma/k)
-    bid         = r - delta
-    ask         = r + delta
+Reservation price:    r = mid - inventory * gamma * sigma^2 * T
+Optimal half-spread:  d = gamma * sigma^2 * T + (2/gamma) * ln(1 + gamma/kappa)
+Quotes:               bid = max(0.01, r - d/2);  ask = min(0.99, r + d/2)
 
-where `s` is the mid price, `q` is signed inventory, `T - t` is time to
-horizon in the same units as sigma, and `k` is order-book intensity.
+`gamma`  — risk aversion (higher => bigger skew toward unwind).
+`kappa`  — order-book intensity (higher => tighter spread).
+Output is clipped to Polymarket's probability range [0.01, 0.99].
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
-from decimal import Decimal, ROUND_DOWN, ROUND_UP, getcontext
-from typing import Final
-
-from bot.config import PricingConfig, get_config
+import math
 
 
-getcontext().prec = 28
+class StoikovModel:
+    """Stateless Avellaneda-Stoikov pricer."""
 
-_ZERO: Final[Decimal] = Decimal("0")
-_ONE: Final[Decimal] = Decimal("1")
-_TWO: Final[Decimal] = Decimal("2")
-_HALF: Final[Decimal] = Decimal("0.5")
-_PRICE_FLOOR: Final[Decimal] = Decimal("0.001")
-_PRICE_CEILING: Final[Decimal] = Decimal("0.999")
-
-
-@dataclass(frozen=True)
-class Quote:
-    """A pair of bid/ask prices plus the reservation price used to derive them."""
-    bid: Decimal
-    ask: Decimal
-    reservation: Decimal
-    half_spread: Decimal
-
-    @property
-    def spread(self) -> Decimal:
-        return self.ask - self.bid
-
-    @property
-    def mid(self) -> Decimal:
-        return (self.ask + self.bid) / _TWO
-
-
-class StoikovPricer:
-    """Stateless Avellaneda-Stoikov pricer driven by `PricingConfig`."""
-
-    def __init__(self, config: PricingConfig | None = None) -> None:
-        self._cfg = config or get_config().pricing
-
-    @property
-    def tick_size(self) -> Decimal:
-        return self._cfg.tick_size
+    def __init__(self, gamma: float = 0.1, kappa: float = 1.5) -> None:
+        if gamma <= 0:
+            raise ValueError("gamma must be positive")
+        if kappa <= 0:
+            raise ValueError("kappa must be positive")
+        self.gamma = float(gamma)
+        self.kappa = float(kappa)
 
     def compute_quotes(
         self,
-        mid: Decimal,
-        inventory: Decimal,
-        sigma: Decimal,
-        ttl_hours: Decimal | None = None,
-    ) -> Quote:
-        """Return the optimal bid/ask quotes for the given market state."""
-        if mid <= _ZERO:
+        mid: float,
+        inventory: float,
+        sigma: float,
+        ttl_hours: float,
+    ) -> tuple[float, float]:
+        """Return `(bid, ask)` for the given market state.
+
+        `mid`       — best estimate of fair value, in [0, 1].
+        `inventory` — signed position (positive == long YES).
+        `sigma`     — per-hour volatility of the mid (stdev of log-returns).
+        `ttl_hours` — hours until market resolution; floored at 0.25 (15min)
+                      because Stoikov's spread term collapses as T → 0.
+        """
+        if mid <= 0:
             raise ValueError("mid must be positive")
-        if sigma < _ZERO:
+        if sigma < 0:
             raise ValueError("sigma must be non-negative")
 
-        ttl = ttl_hours if ttl_hours is not None else self._cfg.default_ttl_hours
-        if ttl <= _ZERO:
-            ttl = Decimal("0.0001")  # avoid zero horizon collapsing spread
+        T = max(float(ttl_hours), 0.25)
+        gamma = self.gamma
+        kappa = self.kappa
+        sigma_sq = float(sigma) * float(sigma)
 
-        gamma = self._cfg.gamma
-        k = self._cfg.k
-        sigma_sq = sigma * sigma
+        r = float(mid) - float(inventory) * gamma * sigma_sq * T
+        delta = gamma * sigma_sq * T + (2.0 / gamma) * math.log(1.0 + gamma / kappa)
 
-        reservation = mid - inventory * gamma * sigma_sq * ttl
+        bid = max(0.01, r - delta / 2.0)
+        ask = min(0.99, r + delta / 2.0)
 
-        inventory_term = gamma * sigma_sq * ttl / _TWO
-        liquidity_term = (_ONE / gamma) * _ln(_ONE + gamma / k)
-        half_spread = inventory_term + liquidity_term
-
-        half_spread = _clip(
-            half_spread,
-            self._cfg.min_spread / _TWO,
-            self._cfg.max_spread / _TWO,
-        )
-
-        bid_raw = reservation - half_spread
-        ask_raw = reservation + half_spread
-
-        bid = _round_to_tick(bid_raw, self._cfg.tick_size, direction="down")
-        ask = _round_to_tick(ask_raw, self._cfg.tick_size, direction="up")
-
-        bid = _clip(bid, _PRICE_FLOOR, _PRICE_CEILING)
-        ask = _clip(ask, _PRICE_FLOOR, _PRICE_CEILING)
-
+        # Ensure bid < ask even under extreme clipping.
         if ask <= bid:
-            ask = _clip(bid + self._cfg.tick_size, _PRICE_FLOOR, _PRICE_CEILING)
+            ask = min(0.99, bid + 0.01)
             if ask <= bid:
-                bid = _clip(ask - self._cfg.tick_size, _PRICE_FLOOR, _PRICE_CEILING)
+                bid = max(0.01, ask - 0.01)
 
-        return Quote(
-            bid=bid,
-            ask=ask,
-            reservation=_clip(reservation, _PRICE_FLOOR, _PRICE_CEILING),
-            half_spread=half_spread,
-        )
-
-
-def _ln(value: Decimal) -> Decimal:
-    if value <= _ZERO:
-        raise ValueError("ln domain error")
-    return value.ln()
-
-
-def _clip(value: Decimal, lo: Decimal, hi: Decimal) -> Decimal:
-    if value < lo:
-        return lo
-    if value > hi:
-        return hi
-    return value
-
-
-def _round_to_tick(value: Decimal, tick: Decimal, direction: str) -> Decimal:
-    if tick <= _ZERO:
-        return value
-    rounding = ROUND_DOWN if direction == "down" else ROUND_UP
-    ticks = (value / tick).to_integral_value(rounding=rounding)
-    return ticks * tick
+        return float(bid), float(ask)
