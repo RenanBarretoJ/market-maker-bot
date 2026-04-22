@@ -50,8 +50,9 @@ database:
   supabase_sync_on_shutdown: true
 
 dashboard:
+  enabled: true              # sobe o FastAPI/uvicorn junto com o bot
   port: 8080
-  host: "0.0.0.0"
+  host: "127.0.0.1"          # use 0.0.0.0 para expor na rede local (firewall prompt)
 
 telegram:
   batch_interval_minutes: 5

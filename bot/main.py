@@ -17,6 +17,7 @@ import signal
 import sys
 from contextlib import suppress
 from pathlib import Path
+from typing import Any
 
 # Make `python bot/main.py` runnable from any cwd.
 _THIS = Path(__file__).resolve()
@@ -86,6 +87,7 @@ class Bot:
         self.supabase = SupabaseClient()
         self.sync_manager = SyncManager(self.db, self.supabase)
         self.broadcaster = None  # wired in attach_dashboard()
+        self.dashboard_server: Any = None  # uvicorn.Server handle
 
         self.quote_manager: QuoteManager | None = None
         self._stop = asyncio.Event()
@@ -109,13 +111,23 @@ class Bot:
         await self.telegram.start()
         await self.sync_manager.start()
 
-        # Wire dashboard broadcaster if the module is importable.
-        try:
-            from dashboard.backend.main import attach_bot, get_broadcaster
-            attach_bot(self)
-            self.broadcaster = get_broadcaster()
-        except Exception as exc:  # pragma: no cover - dashboard optional
-            log.warning("dashboard backend not attached: %s", exc)
+        # Wire dashboard broadcaster + start uvicorn in-process so the user
+        # only has to run `python bot/main.py`. Running in the same process
+        # means the WebSocket broadcaster fires real-time events to the
+        # dashboard without any IPC plumbing.
+        dash_cfg = CONFIG.get("dashboard") or {}
+        if dash_cfg.get("enabled", True):
+            try:
+                from dashboard.backend.main import app as dashboard_app
+                from dashboard.backend.main import attach_bot, get_broadcaster
+                attach_bot(self)
+                self.broadcaster = get_broadcaster()
+                host = str(dash_cfg.get("host", "127.0.0.1"))
+                port = int(dash_cfg.get("port", 8080))
+                await self._start_dashboard_server(dashboard_app, host, port)
+                log.info("dashboard up → http://%s:%d", host, port)
+            except Exception as exc:  # pragma: no cover - dashboard optional
+                log.warning("dashboard backend not attached: %s", exc)
 
         markets = [m["id"] for m in self.registry.get_all_markets()]
         await self.telegram.send(
@@ -170,6 +182,21 @@ class Bot:
                  len(polymarket_markets) + len(kalshi_markets),
                  len(polymarket_markets), len(kalshi_markets))
 
+    async def _start_dashboard_server(self, app: Any, host: str, port: int) -> None:
+        """Launch uvicorn as an asyncio task bound to our event loop."""
+        import uvicorn
+        config = uvicorn.Config(
+            app, host=host, port=port,
+            log_level="warning",   # bot log already handles INFO
+            access_log=False,
+            lifespan="on",
+        )
+        self.dashboard_server = uvicorn.Server(config)
+        # `serve()` is async; park it as a task so main.start() stays non-blocking.
+        self._tasks.append(asyncio.create_task(
+            self.dashboard_server.serve(), name="dashboard-uvicorn",
+        ))
+
     async def _health_loop(self) -> None:
         while not self._stop.is_set():
             try:
@@ -200,6 +227,8 @@ class Bot:
     async def stop(self) -> None:
         log.info("shutting down")
         self._stop.set()
+        if self.dashboard_server is not None:
+            self.dashboard_server.should_exit = True
         if self.quote_manager is not None:
             await self.quote_manager.stop()
         await self.ws.stop()
