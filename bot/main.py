@@ -30,7 +30,9 @@ with suppress(Exception):
     sys.stderr.reconfigure(encoding="utf-8")
 
 from bot.config import CONFIG, PROJECT_ROOT, mode          # noqa: E402
+from bot.data.kalshi_poller import KalshiPoller             # noqa: E402
 from bot.data.market_registry import MarketRegistry         # noqa: E402
+from bot.data.news_monitor import NewsMonitor               # noqa: E402
 from bot.data.polymarket_ws import PolymarketWSClient       # noqa: E402
 from bot.execution.order_router import OrderRouter          # noqa: E402
 from bot.execution.position_tracker import PositionTracker  # noqa: E402
@@ -40,6 +42,7 @@ from bot.pricing.stoikov import StoikovModel                # noqa: E402
 from bot.pricing.volatility import VolatilityCalculator     # noqa: E402
 from bot.risk.event_guard import EventGuard                 # noqa: E402
 from bot.risk.kill_switch import KillSwitch                 # noqa: E402
+from bot.risk.macro_calendar import MacroCalendar           # noqa: E402
 from bot.utils.logger import get_logger                     # noqa: E402
 from bot.utils.telegram import TelegramAlerter              # noqa: E402
 from database.sqlite_db import AsyncSQLiteDB                # noqa: E402
@@ -67,8 +70,18 @@ class Bot:
         self.telegram = TelegramAlerter()
         self.kill_switch = KillSwitch(db=self.db)
         self.kill_switch.bind(order_router=self.order_router, telegram=self.telegram)
-        self.event_guard = EventGuard(self.registry, db=self.db)
+
+        self.macro_calendar = MacroCalendar(CONFIG.get("macro_calendar"))
+        self.news_monitor = NewsMonitor(event_guard=None, telegram=self.telegram)
+        self.event_guard = EventGuard(
+            self.registry, db=self.db,
+            macro_calendar=self.macro_calendar,
+            news_monitor=self.news_monitor,
+        )
+        self.news_monitor._guard = self.event_guard  # late-bind the back ref
+
         self.ws = PolymarketWSClient()
+        self.kalshi = KalshiPoller()
 
         self.supabase = SupabaseClient()
         self.sync_manager = SyncManager(self.db, self.supabase)
@@ -129,11 +142,23 @@ class Bot:
             m["id"] for m in self.registry.get_all_markets()
             if m["platform"] == "polymarket"
         ]
+        kalshi_markets = [
+            m["id"] for m in self.registry.get_all_markets()
+            if m["platform"] == "kalshi"
+        ]
         await self.ws.subscribe(polymarket_markets, self.quote_manager.on_book_update)
+        if kalshi_markets:
+            await self.kalshi.start(
+                kalshi_markets, self.quote_manager.on_book_update, interval=0.5,
+            )
+        await self.news_monitor.start()
+
+        if self.macro_calendar.is_enabled():
+            hrs = self.macro_calendar.hours_to_next_event("fed_markets")
+            if hrs != float("inf"):
+                log.info("MacroCalendar: próximo FOMC em %.1f horas", hrs)
 
         for market in self.registry.get_all_markets():
-            if market["platform"] != "polymarket":
-                continue  # Kalshi joins in Phase 4
             self._tasks.append(asyncio.create_task(
                 self.quote_manager.run(market["id"]),
                 name=f"quote-{market['id']}",
@@ -141,7 +166,9 @@ class Bot:
 
         self._tasks.append(asyncio.create_task(self._health_loop(), name="health"))
 
-        log.info("bot ready — %d quote loops active", len(polymarket_markets))
+        log.info("bot ready — %d quote loops active (polymarket=%d, kalshi=%d)",
+                 len(polymarket_markets) + len(kalshi_markets),
+                 len(polymarket_markets), len(kalshi_markets))
 
     async def _health_loop(self) -> None:
         while not self._stop.is_set():
@@ -176,6 +203,8 @@ class Bot:
         if self.quote_manager is not None:
             await self.quote_manager.stop()
         await self.ws.stop()
+        await self.kalshi.stop()
+        await self.news_monitor.stop()
         for t in self._tasks:
             t.cancel()
         for t in self._tasks:
