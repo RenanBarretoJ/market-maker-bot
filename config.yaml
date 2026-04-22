@@ -13,6 +13,11 @@ platforms:
       - id: "ETH-15min-up"
         category: "eth_15min"
         description: "Ethereum Up or Down - 15 min"
+      - id: "BTC-5min-up"
+        category: "btc_5min"
+        description: "Bitcoin Up or Down - 5 min"
+        tick_interval_override: 0.2
+        min_edge_override: 0.025
   kalshi:
     enabled: true
     markets:
