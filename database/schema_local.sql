@@ -8,6 +8,7 @@ CREATE TABLE IF NOT EXISTS trades (
     fee REAL DEFAULT 0,
     pnl REAL,
     fill_mid REAL,                -- mid snapshot at fill time (used for markout)
+    client_order_id TEXT,         -- links a fill back to the journaled intent
     executed_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
     synced INTEGER DEFAULT 0
 );
@@ -82,3 +83,45 @@ CREATE INDEX IF NOT EXISTS idx_trades_market ON trades(market_id);
 CREATE INDEX IF NOT EXISTS idx_trades_date ON trades(executed_at);
 CREATE INDEX IF NOT EXISTS idx_trades_synced ON trades(synced);
 CREATE INDEX IF NOT EXISTS idx_risk_events_synced ON risk_events(synced);
+
+-- Order intents: journaled BEFORE submission to the broker so that:
+--   * a retry on the same tick reuses the same client_order_id (idempotent),
+--   * a network timeout leaves a row in 'unknown' state for reconciliation,
+--   * we can prove every trade row corresponds to a journaled intent.
+CREATE TABLE IF NOT EXISTS order_intents (
+    client_order_id     TEXT PRIMARY KEY,
+    market_id           TEXT NOT NULL,
+    platform            TEXT NOT NULL,
+    side                TEXT NOT NULL,
+    price               REAL NOT NULL,
+    size                REAL NOT NULL,
+    mode                TEXT NOT NULL,        -- 'dry_run' | 'live'
+    state               TEXT NOT NULL,        -- 'pending'|'submitted'|'rejected'|'filled'|'partial'|'cancelled'|'unknown'
+    broker_order_id     TEXT,
+    model_prob          REAL,
+    market_implied_prob REAL,
+    expected_edge_bps   REAL,
+    cost_bps            REAL,
+    error               TEXT,
+    created_at          TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    updated_at          TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    synced              INTEGER DEFAULT 0
+);
+
+CREATE INDEX IF NOT EXISTS idx_order_intents_market_state
+    ON order_intents (market_id, state);
+CREATE INDEX IF NOT EXISTS idx_order_intents_synced
+    ON order_intents (synced);
+
+-- (idx_trades_clordid_unique is created in sqlite_db._migrate AFTER the
+-- column is ensured to exist, so legacy DBs without the column don't
+-- crash on schema apply.)
+
+-- Generic key/value bot state. Stores the kill-switch latch, last_restart,
+-- execution_mode, model_version, etc. — anything that must survive a
+-- restart and that does not warrant its own table.
+CREATE TABLE IF NOT EXISTS bot_state (
+    key         TEXT PRIMARY KEY,
+    value       TEXT NOT NULL,
+    updated_at  TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);

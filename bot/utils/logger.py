@@ -1,9 +1,10 @@
-"""Structured logger with ANSI colors.
+"""Structured logger with ANSI colors + secret redaction.
 
 All modules call `get_logger(__name__)` to obtain a logger that writes to
 both the console (with per-level color) and a daily-rotating file under
-`logs/bot_YYYY-MM-DD.log`. Uses a custom formatter so CRITICAL stands
-out in bold red while INFO stays readable on dark terminals.
+`logs/bot_YYYY-MM-DD.log`. A global `_SecretFilter` redacts known-secret
+substrings in every emitted record so credentials never end up on disk
+or stdout.
 """
 from __future__ import annotations
 
@@ -41,6 +42,48 @@ class _ColorFormatter(logging.Formatter):
         return f"{color}{msg}{_RESET}" if color else msg
 
 
+class _SecretFilter(logging.Filter):
+    """Redact known-secret substrings from any log record."""
+
+    REDACTED = "***REDACTED***"
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._secrets: list[str] = []
+
+    def update(self, secrets: list[str]) -> None:
+        # Match longer first so a long key isn't half-replaced by a shorter prefix.
+        self._secrets = sorted(
+            {s for s in secrets if isinstance(s, str) and len(s) >= 8},
+            key=len,
+            reverse=True,
+        )
+
+    def filter(self, record: logging.LogRecord) -> bool:  # noqa: D401
+        if not self._secrets:
+            return True
+        try:
+            msg = record.getMessage()
+        except Exception:
+            return True
+        redacted = msg
+        for s in self._secrets:
+            if s and s in redacted:
+                redacted = redacted.replace(s, self.REDACTED)
+        if redacted != msg:
+            record.msg = redacted
+            record.args = ()
+        return True
+
+
+_secret_filter = _SecretFilter()
+
+
+def install_secret_filter(secrets: list[str]) -> None:
+    """Update the live secret list. Idempotent — safe to call after reload()."""
+    _secret_filter.update(secrets)
+
+
 def _ensure_configured() -> None:
     global _configured
     if _configured:
@@ -59,14 +102,24 @@ def _ensure_configured() -> None:
     )
     file_handler.suffix = "%Y-%m-%d"
     file_handler.setFormatter(file_formatter)
+    file_handler.addFilter(_secret_filter)
     root.addHandler(file_handler)
 
     console_handler = logging.StreamHandler(sys.stdout)
     console_handler.setFormatter(_ColorFormatter(_FORMAT, datefmt=_DATE_FORMAT))
+    console_handler.addFilter(_secret_filter)
     root.addHandler(console_handler)
 
     for noisy in ("websockets", "httpx", "apscheduler", "urllib3"):
         logging.getLogger(noisy).setLevel(logging.WARNING)
+
+    # Auto-install secrets from ENV at first configuration. Callers can call
+    # install_secret_filter() again after reload().
+    try:
+        from bot.config import ENV
+        _secret_filter.update(list(ENV.values()))
+    except Exception:  # pragma: no cover — config might be transiently broken
+        pass
 
     _configured = True
 

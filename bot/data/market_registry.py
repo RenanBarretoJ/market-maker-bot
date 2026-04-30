@@ -12,6 +12,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 from bot.config import CONFIG
+from bot.execution.tick_size import DEFAULT_TICK
 
 
 class MarketRegistry:
@@ -33,6 +34,7 @@ class MarketRegistry:
                     "description": m.get("description", ""),
                     "tick_interval_override": m.get("tick_interval_override"),
                     "min_edge_override": m.get("min_edge_override"),
+                    "tick_size": m.get("tick_size"),  # None => use default
                     "resolution_at": m.get("resolution_at"),  # ISO timestamp if fixed
                 }
                 self._markets[entry["id"]] = entry
@@ -51,6 +53,7 @@ class MarketRegistry:
             "description": "",
             "tick_interval_override": None,
             "min_edge_override": None,
+            "tick_size": None,
             "resolution_at": None,
         }
 
@@ -89,3 +92,22 @@ class MarketRegistry:
 
     def is_near_expiry(self, market_id: str, threshold_hours: float = 48.0) -> bool:
         return self.time_to_expiry_hours(market_id) < threshold_hours
+
+    def get_tick_size(self, market_id: str) -> float:
+        """Per-market tick size, falling back to ``DEFAULT_TICK`` (0.01).
+
+        Polymarket markets occasionally use 0.001 at extreme probabilities;
+        Kalshi uses 0.01 throughout. Override per market via the YAML key
+        ``tick_size`` (e.g. ``tick_size: 0.001``).
+        """
+        m = self._markets.get(market_id)
+        if m is None:
+            return DEFAULT_TICK
+        ts = m.get("tick_size")
+        if ts is None:
+            return DEFAULT_TICK
+        try:
+            value = float(ts)
+        except (TypeError, ValueError):
+            return DEFAULT_TICK
+        return value if value > 0 else DEFAULT_TICK

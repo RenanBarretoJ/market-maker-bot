@@ -62,6 +62,17 @@ class AsyncSQLiteDB:
         if "fill_mid" not in cols:
             await self._conn.execute("ALTER TABLE trades ADD COLUMN fill_mid REAL")
             log.info("migrated: trades.fill_mid added")
+        if "client_order_id" not in cols:
+            await self._conn.execute(
+                "ALTER TABLE trades ADD COLUMN client_order_id TEXT"
+            )
+            log.info("migrated: trades.client_order_id added")
+        # Idempotency guard for fill booking: one trade row per clordid.
+        # Partial index so legacy NULL rows are still allowed.
+        await self._conn.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_trades_clordid_unique "
+            "ON trades (client_order_id) WHERE client_order_id IS NOT NULL"
+        )
 
     async def close(self) -> None:
         if self._conn is not None:
@@ -85,25 +96,37 @@ class AsyncSQLiteDB:
         fee: float = 0.0,
         pnl: float | None = None,
         fill_mid: float | None = None,
+        client_order_id: str | None = None,
     ) -> int:
         conn = self._require()
         cur = await conn.execute(
             """
             INSERT INTO trades
                 (market_id, platform, side, price, size, fee, pnl,
-                 fill_mid, executed_at, synced)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
+                 fill_mid, client_order_id, executed_at, synced)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
             """,
             (
                 market_id, platform, side.upper(),
                 float(price), float(size), float(fee),
                 float(pnl) if pnl is not None else None,
                 float(fill_mid) if fill_mid is not None else None,
+                client_order_id,
                 _now_iso(),
             ),
         )
         await conn.commit()
         return int(cur.lastrowid or 0)
+
+    async def get_trade_by_clordid(self, client_order_id: str) -> dict[str, Any] | None:
+        """Look up a trade by its journaled client_order_id (idempotency)."""
+        conn = self._require()
+        cur = await conn.execute(
+            "SELECT * FROM trades WHERE client_order_id = ? LIMIT 1",
+            (client_order_id,),
+        )
+        row = await cur.fetchone()
+        return dict(row) if row else None
 
     async def get_recent_trades(self, n: int = 50) -> list[dict[str, Any]]:
         conn = self._require()
@@ -445,6 +468,132 @@ class AsyncSQLiteDB:
             params,
         )
         return [dict(r) for r in await cur.fetchall()]
+
+    # ---------- order intents (idempotency journal) ----------
+
+    async def insert_order_intent(
+        self,
+        *,
+        client_order_id: str,
+        market_id: str,
+        platform: str,
+        side: str,
+        price: float,
+        size: float,
+        mode: str,
+        model_prob: float | None = None,
+        market_implied_prob: float | None = None,
+        expected_edge_bps: float | None = None,
+        cost_bps: float | None = None,
+    ) -> bool:
+        """Journal an intent BEFORE submission. Returns True if it was a fresh
+        insert; False if the same `client_order_id` was already recorded
+        (i.e. this is a retry — caller must not submit again)."""
+        conn = self._require()
+        cur = await conn.execute(
+            """
+            INSERT OR IGNORE INTO order_intents
+                (client_order_id, market_id, platform, side, price, size,
+                 mode, state, model_prob, market_implied_prob,
+                 expected_edge_bps, cost_bps, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                client_order_id, market_id, platform, side.upper(),
+                float(price), float(size), str(mode),
+                float(model_prob) if model_prob is not None else None,
+                float(market_implied_prob) if market_implied_prob is not None else None,
+                float(expected_edge_bps) if expected_edge_bps is not None else None,
+                float(cost_bps) if cost_bps is not None else None,
+                _now_iso(), _now_iso(),
+            ),
+        )
+        await conn.commit()
+        # rowcount == 0 means INSERT OR IGNORE skipped due to PK conflict.
+        return (cur.rowcount or 0) > 0
+
+    async def update_order_intent_state(
+        self,
+        client_order_id: str,
+        *,
+        state: str,
+        broker_order_id: str | None = None,
+        error: str | None = None,
+    ) -> None:
+        valid = {
+            "pending", "submitted", "rejected",
+            "filled", "partial", "cancelled", "unknown",
+            "cancel_pending",       # cancel sent to broker, ack not yet received
+        }
+        if state not in valid:
+            raise ValueError(f"order intent state inválido: {state!r}")
+        conn = self._require()
+        await conn.execute(
+            """
+            UPDATE order_intents
+               SET state = ?,
+                   broker_order_id = COALESCE(?, broker_order_id),
+                   error           = COALESCE(?, error),
+                   updated_at      = ?
+             WHERE client_order_id = ?
+            """,
+            (state, broker_order_id, error, _now_iso(), client_order_id),
+        )
+        await conn.commit()
+
+    async def get_open_intents(self) -> list[dict[str, Any]]:
+        """Intents the reconciler/UI should still care about.
+
+        Includes 'unknown' (lost submission ack) and 'cancel_pending'
+        (lost cancel ack) so the reconciler resolves both. Excludes
+        terminal states ('filled','rejected','cancelled')."""
+        conn = self._require()
+        cur = await conn.execute(
+            "SELECT * FROM order_intents "
+            "WHERE state IN ('pending','submitted','partial','unknown','cancel_pending') "
+            "ORDER BY created_at ASC"
+        )
+        return [dict(r) for r in await cur.fetchall()]
+
+    async def get_order_intent(self, client_order_id: str) -> dict[str, Any] | None:
+        conn = self._require()
+        cur = await conn.execute(
+            "SELECT * FROM order_intents WHERE client_order_id = ?",
+            (client_order_id,),
+        )
+        row = await cur.fetchone()
+        return dict(row) if row else None
+
+    # ---------- bot_state (key/value persistence) ----------
+
+    async def state_get(self, key: str) -> str | None:
+        conn = self._require()
+        cur = await conn.execute(
+            "SELECT value FROM bot_state WHERE key = ?", (key,),
+        )
+        row = await cur.fetchone()
+        return row[0] if row else None
+
+    async def state_set(self, key: str, value: str) -> None:
+        conn = self._require()
+        await conn.execute(
+            """
+            INSERT INTO bot_state (key, value, updated_at)
+            VALUES (?, ?, ?)
+            ON CONFLICT(key) DO UPDATE SET
+                value      = excluded.value,
+                updated_at = excluded.updated_at
+            """,
+            (key, value, _now_iso()),
+        )
+        await conn.commit()
+
+    async def state_delete(self, key: str) -> None:
+        conn = self._require()
+        await conn.execute("DELETE FROM bot_state WHERE key = ?", (key,))
+        await conn.commit()
+
+    # ---------- backtest reads ----------
 
     async def get_top_backtest_results(
         self, market_id: str | None = None, limit: int = 10,

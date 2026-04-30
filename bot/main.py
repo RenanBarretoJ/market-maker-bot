@@ -30,26 +30,32 @@ with suppress(Exception):
 with suppress(Exception):
     sys.stderr.reconfigure(encoding="utf-8")
 
-from bot.analysis.markout_recorder import MarkoutRecorder   # noqa: E402
-from bot.config import CONFIG, PROJECT_ROOT, mode          # noqa: E402
-from bot.data.kalshi_poller import KalshiPoller             # noqa: E402
-from bot.data.market_registry import MarketRegistry         # noqa: E402
-from bot.data.news_monitor import NewsMonitor               # noqa: E402
-from bot.data.polymarket_ws import PolymarketWSClient       # noqa: E402
-from bot.execution.order_router import OrderRouter          # noqa: E402
-from bot.execution.position_tracker import PositionTracker  # noqa: E402
-from bot.execution.quote_manager import QuoteManager        # noqa: E402
-from bot.pricing.inventory import InventoryManager          # noqa: E402
-from bot.pricing.stoikov import StoikovModel                # noqa: E402
-from bot.pricing.volatility import VolatilityCalculator     # noqa: E402
-from bot.risk.event_guard import EventGuard                 # noqa: E402
-from bot.risk.kill_switch import KillSwitch                 # noqa: E402
-from bot.risk.macro_calendar import MacroCalendar           # noqa: E402
-from bot.utils.logger import get_logger                     # noqa: E402
-from bot.utils.telegram import TelegramAlerter              # noqa: E402
-from database.sqlite_db import AsyncSQLiteDB                # noqa: E402
-from database.supabase_client import SupabaseClient         # noqa: E402
-from database.sync_manager import SyncManager               # noqa: E402
+from datetime import datetime                                # noqa: E402
+from bot.analysis.markout_recorder import MarkoutRecorder    # noqa: E402
+from bot.config import (                                     # noqa: E402
+    CONFIG, ENV, PROJECT_ROOT, is_live_mode, mode, mode_diagnostic,
+)
+from bot.data.kalshi_poller import KalshiPoller              # noqa: E402
+from bot.data.market_registry import MarketRegistry          # noqa: E402
+from bot.data.news_monitor import NewsMonitor                # noqa: E402
+from bot.data.polymarket_ws import PolymarketWSClient        # noqa: E402
+from bot.execution.broker_adapter import NullBrokerAdapter   # noqa: E402
+from bot.execution.fill_bookkeeper import FillBookkeeper     # noqa: E402
+from bot.execution.order_router import OrderRouter           # noqa: E402
+from bot.execution.position_tracker import PositionTracker   # noqa: E402
+from bot.execution.quote_manager import QuoteManager         # noqa: E402
+from bot.execution.reconciler import Reconciler              # noqa: E402
+from bot.pricing.inventory import InventoryManager           # noqa: E402
+from bot.pricing.stoikov import StoikovModel                 # noqa: E402
+from bot.pricing.volatility import VolatilityCalculator      # noqa: E402
+from bot.risk.event_guard import EventGuard                  # noqa: E402
+from bot.risk.kill_switch import KillSwitch                  # noqa: E402
+from bot.risk.macro_calendar import MacroCalendar            # noqa: E402
+from bot.utils.logger import get_logger, install_secret_filter  # noqa: E402
+from bot.utils.telegram import TelegramAlerter               # noqa: E402
+from database.sqlite_db import AsyncSQLiteDB                 # noqa: E402
+from database.supabase_client import SupabaseClient          # noqa: E402
+from database.sync_manager import SyncManager                # noqa: E402
 
 
 log = get_logger(__name__)
@@ -68,10 +74,36 @@ class Bot:
         self.inventory = InventoryManager()
         self.volatility = VolatilityCalculator()
         self.position_tracker = PositionTracker()
-        self.order_router = OrderRouter()
+        self.order_router = OrderRouter(db=self.db, registry=self.registry)
         self.telegram = TelegramAlerter()
         self.kill_switch = KillSwitch(db=self.db)
         self.kill_switch.bind(order_router=self.order_router, telegram=self.telegram)
+
+        # Single FillBookkeeper instance shared by QuoteManager (sim path)
+        # and Reconciler (live path). Same code books both kinds of fills,
+        # so dry_run exercises the live execution surface.
+        self.fill_bookkeeper = FillBookkeeper(
+            db=self.db,
+            position_tracker=self.position_tracker,
+            router=self.order_router,
+        )
+
+        # Reconciler runs against a broker adapter. Until live broker code
+        # is plugged in, we use NullBrokerAdapter — the reconciler runs but
+        # no-ops every tick.
+        self.broker_adapter = NullBrokerAdapter()
+        self.reconciler = Reconciler(
+            db=self.db,
+            broker=self.broker_adapter,
+            position_tracker=self.position_tracker,
+            kill_switch=self.kill_switch,
+            telegram=self.telegram,
+            fill_bookkeeper=self.fill_bookkeeper,
+            order_router=self.order_router,
+            interval_seconds=float(
+                CONFIG.get("execution", {}).get("reconcile_interval_seconds", 60.0)
+            ),
+        )
 
         self.macro_calendar = MacroCalendar(CONFIG.get("macro_calendar"))
         self.news_monitor = NewsMonitor(event_guard=None, telegram=self.telegram)
@@ -97,22 +129,52 @@ class Bot:
 
     def _print_banner(self) -> None:
         markets = [m["id"] for m in self.registry.get_all_markets()]
-        print(
-            "\n"
-            "═══════════════════════════════════════\n"
-            " MARKET MAKER BOT — iniciando\n"
-            f" Modo: {mode().upper()} (sem ordens reais)\n"
-            f" Mercados: {', '.join(markets) or '(nenhum)'}\n"
-            f" Capital configurado: ${CONFIG['risk']['max_total_exposure']:.0f}\n"
-            "═══════════════════════════════════════\n"
-        )
+        diag = mode_diagnostic()
+        line = "═" * 60
+        if is_live_mode():
+            print(
+                f"\n{line}\n"
+                f"  ⚠️  LIVE MODE — REAL MONEY AT RISK  ⚠️\n"
+                f"{line}\n"
+                f"  Mercados: {', '.join(markets) or '(nenhum)'}\n"
+                f"  Capital configurado: ${CONFIG['risk']['max_total_exposure']:.0f}\n"
+                f"{line}\n"
+            )
+        else:
+            print(
+                f"\n{line}\n"
+                f"  MARKET MAKER BOT — DRY-RUN (sem ordens reais)\n"
+                f"  yaml={diag['yaml']} env={diag['env']} "
+                f"flag={diag['flag_file']} ack={diag['ack_ok']}\n"
+                f"  missing={diag['missing'] or 'none — fully armed'}\n"
+                f"  Mercados: {', '.join(markets) or '(nenhum)'}\n"
+                f"  Capital configurado: ${CONFIG['risk']['max_total_exposure']:.0f}\n"
+                f"{line}\n"
+            )
 
     async def start(self) -> None:
         self._print_banner()
         await self.db.init_db()
+
+        # ── State rehydration (P0.4) ──────────────────────────────────────
+        # Replay trades to reconstruct ledgers; reload kill-switch latch so
+        # a restart cannot 'forget' a previous trip.
+        replayed = await self.position_tracker.load_from_db(self.db)
+        log.info("position tracker rehydrated from %d trades", replayed)
+        await self.kill_switch.load()
+
+        # Housekeeping — record boot mode + timestamp.
+        await self.db.state_set("last_restart", datetime.utcnow().isoformat())
+        await self.db.state_set("execution_mode", mode())
+
+        # Refresh the secret filter against the just-loaded ENV (in case
+        # logger was imported before .env was available).
+        install_secret_filter(list(ENV.values()))
+
         await self.telegram.start()
         await self.sync_manager.start()
         await self.markout_recorder.start()
+        await self.reconciler.start()
 
         # Wire dashboard broadcaster + start uvicorn in-process so the user
         # only has to run `python bot/main.py`. Running in the same process
@@ -145,6 +207,7 @@ class Bot:
             pricer=self.pricer,
             inventory=self.inventory,
             volatility=self.volatility,
+            fill_bookkeeper=self.fill_bookkeeper,
             kill_switch=self.kill_switch,
             order_router=self.order_router,
             position_tracker=self.position_tracker,
@@ -238,6 +301,7 @@ class Bot:
         await self.kalshi.stop()
         await self.news_monitor.stop()
         await self.markout_recorder.stop()
+        await self.reconciler.stop()
         for t in self._tasks:
             t.cancel()
         for t in self._tasks:

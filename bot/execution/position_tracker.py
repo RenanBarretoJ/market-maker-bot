@@ -8,11 +8,17 @@ times the cleared size, minus fees.
 
 Everything is float64 so callers can mix this into numpy / chart code
 cheaply. Persistence lives in SQLite via `AsyncSQLiteDB.insert_trade`.
+
+On bot restart, ``load_from_db`` replays historical trades to rehydrate
+ledgers — the in-memory state is a deterministic projection of the
+trades table. This is the contract that lets us survive crashes without
+forgetting positions.
 """
 from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import date
+from typing import Any
 
 
 @dataclass
@@ -130,3 +136,32 @@ class PositionTracker:
             }
             for mid, l in self._ledgers.items()
         }
+
+    async def load_from_db(self, db: Any) -> int:
+        """Rehydrate ledgers by replaying historical trades.
+
+        Idempotent: clears in-memory state, then re-applies every fill in
+        ``trades`` ordered by id. Returns the number of fills replayed.
+
+        Contract: ``trades`` is the source of truth — manual rows or DB
+        edits will produce different in-memory state. That's intentional;
+        we don't allow phantom state.
+        """
+        self._ledgers.clear()
+        # Pull every trade in id order. The cap (1M) is a safety bound;
+        # real workloads will hit a few thousand at most per restart.
+        rows = await db.get_recent_trades(n=1_000_000)
+        rows.sort(key=lambda r: int(r["id"]))
+        replayed = 0
+        for r in rows:
+            try:
+                self._ledger(r["market_id"]).add_fill(
+                    str(r["side"]),
+                    float(r["price"]),
+                    float(r["size"]),
+                    float(r.get("fee") or 0.0),
+                )
+                replayed += 1
+            except Exception:  # malformed row — skip but don't poison state
+                continue
+        return replayed
