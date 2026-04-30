@@ -10,14 +10,19 @@ platforms:
   polymarket:
     enabled: true
     markets:
-      # Token_ids reais - shadow-mode test.
-      # Use `python scripts/list_polymarket_markets.py` para descobrir mais.
-      - id: "64575112906857627673396031002364315784778510108272214779568803819416675082435"
+      # 4 mercados com flow ativo para o shadow-mode test.
+      - id: "88647607723106511951468378335533316828086813011467972328208529841667132719978"
+        category: "nba_spread"
+        description: "Pistons -8.5 vs (live basketball)"
+      - id: "12871709541047871704513889022411616106868870898277358454338067326197892812931"
+        category: "esports"
+        description: "Valorant: NAVI vs Team Liquid (BO3) VCT EMEA"
+      - id: "34766028347506620602341135095648390809627910354583805333451958624638557719757"
+        category: "nhl"
+        description: "Stars vs Wild (NHL live)"
+      - id: "114227892770680257892005417678412526129417636123523652374203243614381928583640"
         category: "politics"
-        description: "US x Iran permanent peace deal by April 30, 2026 (YES)"
-      - id: "22893138393795740138249503228269517733051888602506683062209713465144747482167"
-        category: "btc_monthly"
-        description: "Will Bitcoin reach $80,000 in April? (YES)"
+        description: "US x Iran diplomatic meeting by April 30, 2026"
   kalshi:
     enabled: false           # desligado durante o shadow-mode test
     markets: []
